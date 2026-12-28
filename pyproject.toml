@@ -1,0 +1,79 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "droidhub"
+version = "0.8.0"
+description = "Connect any app to a DroidHub room: send and receive video, audio and real-time data, call methods across the room, and manage rooms, connections, keys and orgs."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+authors = [{ name = "DroidHub" }]
+keywords = ["droidhub", "realtime", "video", "data", "webrtc", "rooms"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Framework :: AsyncIO",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: Communications :: Conferencing",
+  "Topic :: Multimedia :: Video",
+  "Typing :: Typed",
+]
+dependencies = [
+  "httpx>=0.25",
+  "typing_extensions>=4.7",
+]
+
+[project.optional-dependencies]
+# Joining rooms (video, audio, data, RPC) needs LiveKit's Python SDK.
+rtc = ["livekit>=1.0.12,<2"]
+
+[project.urls]
+Homepage = "https://platform.droidhub.cloud/docs/sdk"
+Repository = "https://github.com/droidhub-oss/sdk-python"
+Issues = "https://github.com/droidhub-oss/sdk-python/issues"
+Changelog = "https://github.com/droidhub-oss/sdk-python/blob/main/CHANGELOG.md"
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "mypy>=1.10", "pyright>=1.1.380", "ruff>=0.6"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/droidhub"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "examples", "README.md", "CHANGELOG.md", "LICENSE"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = ["live: needs DROIDHUB_URL and DROIDHUB_API_KEY (a test organisation's key)"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py39"
+extend-exclude = ["*.md"]
+
+[tool.ruff.lint]
+# Typed dicts are evaluated at runtime on 3.9: keep Optional/Union, not X | None.
+select = ["E", "F", "W", "I", "B", "SIM"]
+ignore = ["E501", "SIM105", "SIM108"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+files = ["src/droidhub", "tests/types"]
+
+[[tool.mypy.overrides]]
+module = ["livekit", "livekit.*"]
+ignore_missing_imports = true
+
+[tool.pyright]
+venvPath = "."
+venv = ".venv"
+include = ["src", "tests/types"]
+pythonVersion = "3.9"
