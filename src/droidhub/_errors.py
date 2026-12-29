@@ -37,6 +37,11 @@ __all__ = ["DroidHubError"]
 #   no_owner                 409
 #   too_many_invitations     409: the organisation's pending-invitation limit
 #   already_rolled           409: that key was rolled already; roll its replacement
+#   usage_limit_reached      402: the organisation used its plan's included minutes this month
+#   spend_cap_reached        402: the organisation reached its spend cap this month
+#   card_required            402: keeping recordings needs a card on file
+#   recording_in_progress    409: the recording is still being written
+#   safety_unavailable       503: the e-stop can't be read or changed right now
 #   internal_error           500: the API failed; quote request_id when you report it
 #
 # The SDK (status 0 unless noted):

@@ -5,6 +5,17 @@ and versions follow [semantic versioning](https://semver.org/). Before 1.0.0, a
 minor version can change the API. Versions match the JavaScript SDK
 (`@droidhub/sdk`) whose features they carry.
 
+## [Unreleased]
+
+### Fixed
+
+- Reserved topics: `"*"` handlers and failsafes no longer see any topic starting with `dh.` (only `dh.rpc` was left out). A v1 robot's `dh.hb` heartbeat, or a server message on a `dh.` topic, could keep a `"*"` failsafe from stopping. A handler for that exact topic still gets it.
+- Sending on a `dh.` topic is refused with `invalid_request`, as the API now refuses it.
+
+### Added
+
+- Error codes the API sends, listed in `droidhub.errors`: `usage_limit_reached` and `spend_cap_reached` (402), `card_required` (402), `recording_in_progress` (409), `safety_unavailable` (503).
+
 ## [0.8.0] - 2026-12-28
 
 ### Added
