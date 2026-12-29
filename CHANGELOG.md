@@ -13,8 +13,12 @@ minor version can change the API. Versions match the JavaScript SDK
 - Sending on a `dh.` topic is refused with `invalid_request`, as the API now refuses it.
 - RPC takes the caller from the media server only. A request whose sender isn't known yet (a connection's first moments in the room) is no longer answered as whatever identity it claims in its own `from`, so `ctx.from_` can't be spoofed; its caller times out. An answer whose sender isn't known no longer resolves a call.
 
+- A room whose safety state has a version this SDK doesn't know (`droidhub.v` in its metadata) now counts as e-stopped, with a reason saying to update the SDK. It used to count as clear. A room with no version reads as before.
+- `timeout` is one limit for the whole request, answer included, and holds for an `http_client` you pass too. It used to be httpx's limit for each phase, on the SDK's own client only. 0 now means no limit, like `None`; a negative `timeout` is refused with `invalid_request`.
+
 ### Added
 
+- Every API request sends `DroidHub-SDK: python/<version>`, so the API knows which SDK called.
 - Error codes the API sends, listed in `droidhub.errors`: `usage_limit_reached` and `spend_cap_reached` (402), `card_required` (402), `recording_in_progress` (409), `safety_unavailable` (503).
 
 ## [0.8.0] - 2026-12-28

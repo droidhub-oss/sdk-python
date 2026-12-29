@@ -302,9 +302,12 @@ if failed:
 `base_url` defaults to `https://platform.droidhub.cloud`. The client retries a
 request the API rate-limited (after its `Retry-After`), and reads that hit a
 network error or a 502, 503 or 504, up to `max_retries` times (0 turns it off).
+A request with no answer after `timeout` seconds (default 60; 0 or `None` for
+no limit) fails with `network_error`, and only reads are retried.
 Each key gets 600 requests a minute, except server keys, which have no limit.
 Stream keys always have it. Pass your own `httpx.AsyncClient` as `http_client`
-for proxies, timeouts or custom transports; the SDK never closes one you pass.
+for proxies or custom transports; the SDK never closes one you pass, and
+`timeout` applies to it too. Every request sends `DroidHub-SDK: python/<version>`.
 Use `async with DroidHub(...) as dh:` or `await dh.aclose()` to release the
 connections the client opened itself.
 
