@@ -172,8 +172,8 @@ class Rpc:
 
         if envelope.get("kind") == "res":
             call = self._pending.get(envelope["id"])
-            # Only the connection that was called can answer.
-            if call is None or (message.from_ is not None and message.from_ != call.to):
+            # Only the connection that was called can answer, and only when the media server says it's them.
+            if call is None or message.from_ is None or message.from_ != call.to:
                 return
             del self._pending[envelope["id"]]
             call.timer.cancel()
@@ -189,8 +189,11 @@ class Rpc:
                 )
             return
         if envelope.get("kind") == "req":
-            sender = message.from_ if message.from_ is not None else envelope.get("from")
-            task = asyncio.ensure_future(self._answer(envelope, sender))
+            # The caller is who the media server says sent it, never what the request claims: a request
+            # whose sender isn't known yet (a newcomer's first moments) goes unanswered; its caller times out.
+            if not message.from_:
+                return
+            task = asyncio.ensure_future(self._answer(envelope, message.from_))
             self._answers.add(task)
             task.add_done_callback(self._answers.discard)
 

@@ -1048,6 +1048,31 @@ async def test_rpc_answer_only_from_callee() -> None:
     assert isinstance(err, DroidHubError) and err.code == "rpc_timeout", "only the connection called can answer"
 
 
+async def test_rpc_sender_comes_from_the_media_server() -> None:
+    sent: List[Any] = []
+
+    async def send(topic: str, data: bytes, to: Any, reliable: bool) -> None:
+        sent.append((topic, data, to))
+
+    c = ConnectionCore(grant_with(None, can=["data.publish"]), send)
+    called = []
+    c.rpc.handle("battery", lambda payload, ctx: called.append(ctx.from_) or 1)
+    claim = {"rpc": 1, "kind": "req", "id": "r1", "method": "battery", "from": "admin", "payload": None}
+    c.receive(data_message("dh.rpc", None, json.dumps(claim).encode()))
+    await asyncio.sleep(0.01)
+    assert called == [] and sent == [], "a request whose sender isn't known goes unanswered, whatever it claims"
+
+    pending = asyncio.ensure_future(c.rpc.call("rover", "battery", timeout_ms=50))
+    await asyncio.sleep(0.005)
+    call_id = next(iter(c.rpc._pending))
+    forged = json.dumps({"rpc": 1, "kind": "res", "id": call_id, "ok": True, "payload": "forged"}).encode()
+    c.receive(data_message("dh.rpc", None, forged))
+    err = await rejects(pending)
+    assert isinstance(err, DroidHubError) and err.code == "rpc_timeout", (
+        "an answer whose sender isn't known doesn't count"
+    )
+
+
 # ----------------------------------------------------------------- failsafe
 
 BYTES = b"{}"
