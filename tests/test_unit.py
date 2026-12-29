@@ -84,6 +84,19 @@ async def test_settings() -> None:
     assert requests[3].method == "PATCH" and requests[3].body["room"]["maxConnections"] == 4
 
 
+async def test_keep_recordings() -> None:
+    view = {"settings": {"hls": {"resolution": "720p", "keep": True}}, "overrides": {"hls": {"keep": True}}}
+    dh, requests = stubbed(ok(view))
+    got = await dh.room("room_1").settings.update({"hls": {"keep": True}})
+    assert requests[0].body == {"hls": {"keep": True}} and got["settings"]["hls"]["keep"] is True
+    assert "keep" in droidhub.types.HlsSettings.__annotations__
+
+    refusal = {"error": {"code": "card_required", "message": "Keeping recordings needs a card on file."}}
+    dh, _ = stubbed(lambda _r: httpx.Response(402, json=refusal))
+    err = await rejects(dh.org.settings.update({"hls": {"keep": True}}))
+    assert isinstance(err, DroidHubError) and err.code == "card_required" and err.status == 402
+
+
 async def test_room_create() -> None:
     dh, requests = stubbed(lambda _r: httpx.Response(201, json={"room": {"id": "room_1", "name": "Lab"}}))
     room = await dh.room.create(name="Lab", settings={"video": {"resolution": "1080p"}})
@@ -580,6 +593,13 @@ def grant_with(media: Optional[Dict[str, Any]], **over: Any) -> Dict[str, Any]:
     return grant
 
 
+class LiveKitError(Exception):
+    """Built like LiveKit's PublishTrackError, UnpublishTrackError and PublishDataError."""
+
+    def __init__(self, message: str) -> None:
+        self.message = message
+
+
 class FakePublication:
     def __init__(self, sid: str, kind: int, name: str = "main", track: Any = None) -> None:
         self.sid = sid
@@ -607,14 +627,32 @@ class FakeLocal(FakeParticipant):
         self._published = published
         self._sent = sent
 
+        self.fails: Dict[str, Any] = {}
+        """What a call raises instead of working ("publish_track"...), or a future it waits on first."""
+
+    async def _fail(self, call: str) -> None:
+        failure = self.fails.get(call)
+        if isinstance(failure, asyncio.Future):
+            await failure
+        elif failure is not None:
+            raise failure
+
     async def publish_track(self, track: Any, options: Any) -> Any:
+        await self._fail("publish_track")
         self._published.append({"track": track, "options": options})
-        return type("Pub", (), {"sid": f"TR_{len(self._published)}"})()
+        publication = FakePublication(f"TR_{len(self._published)}", 0)
+        self.track_publications[publication.sid] = publication
+        return publication
 
     async def unpublish_track(self, sid: str) -> None:
+        await self._fail("unpublish_track")
+        if sid not in self.track_publications:
+            raise LiveKitError("track not found")
+        del self.track_publications[sid]
         self._published.append({"unpublished": sid})
 
     async def publish_data(self, data: bytes, **kw: Any) -> None:
+        await self._fail("publish_data")
         self._sent.append({"data": data, **kw})
 
 
@@ -646,6 +684,10 @@ class FakeRtc:
         self.sent: List[Dict[str, Any]] = []
         self.sources: List[Dict[str, Any]] = []
         self.frames: List[Any] = []
+        self.audio_sources: List[Any] = []
+        self.already_there: Dict[str, FakeParticipant] = {}
+        self.connect_failure: Optional[Exception] = None
+        self.stream_failure: Optional[Exception] = None
         rtc = self
 
         class Room:
@@ -654,8 +696,10 @@ class FakeRtc:
             def __init__(self) -> None:
                 Room.last = self
                 rtc.room = self
-                self.remote_participants: Dict[str, FakeParticipant] = {}
+                self.remote_participants: Dict[str, FakeParticipant] = dict(rtc.already_there)
                 self.metadata = ""
+                self.left = 0
+                self.disconnect_failure: Optional[Exception] = None
                 self.local_participant = FakeLocal(rtc.published, rtc.sent)
                 self.handlers: Dict[str, List[Callable[..., Any]]] = {}
                 self.connected_with: Any = None
@@ -668,10 +712,24 @@ class FakeRtc:
                     handler(*args)
 
             async def connect(self, url: str, token: str, options: Any) -> None:
+                if rtc.connect_failure:
+                    raise rtc.connect_failure
                 self.connected_with = (url, token, options.kw)
 
             async def disconnect(self) -> None:
+                self.left += 1
+                if self.disconnect_failure:
+                    raise self.disconnect_failure
                 self.fire("disconnected", 1)
+
+            def disconnected_by(self, local: FakeLocal, call: str, error: Exception) -> None:
+                """The room ends during this call, which then fails."""
+
+                async def fail(*_: Any, **__: Any) -> None:
+                    self.fire("disconnected", 4)
+                    raise error
+
+                setattr(local, call, fail)
 
         class VideoSource:
             def __init__(self, width: int, height: int) -> None:
@@ -683,16 +741,19 @@ class FakeRtc:
         class AudioSource:
             def __init__(self, sample_rate: int, channels: int) -> None:
                 rtc.sources.append({"sample_rate": sample_rate, "channels": channels})
+                rtc.audio_sources.append(self)
                 self.cleared = 0
+                self.closed = False
 
             async def capture_frame(self, frame: Any) -> None:
                 rtc.frames.append(frame)
 
             def clear_queue(self) -> None:
+                assert not self.closed
                 self.cleared += 1
 
             async def aclose(self) -> None:
-                pass
+                self.closed = True
 
         class LocalVideoTrack:
             @staticmethod
@@ -712,6 +773,11 @@ class FakeRtc:
             def __init__(self, data: Any, sample_rate: int, channels: int, per_channel: int) -> None:
                 self.args = (bytes(data), sample_rate, channels, per_channel)
 
+        class VideoStream:
+            def __init__(self, track: Any, **kw: Any) -> None:
+                if rtc.stream_failure:
+                    raise rtc.stream_failure
+
         class DisconnectReason:
             @staticmethod
             def Name(value: int) -> str:  # noqa: N802
@@ -724,6 +790,7 @@ class FakeRtc:
         self.LocalAudioTrack = LocalAudioTrack
         self.VideoFrame = VideoFrame
         self.AudioFrame = AudioFrame
+        self.VideoStream = self.AudioStream = VideoStream
         self.DisconnectReason = DisconnectReason
         self.room: Any = None
 
@@ -838,9 +905,9 @@ async def test_frames_and_mute() -> None:
     conn = await connect_livekit(rtc, grant_with(None))  # type: ignore[arg-type]
     from droidhub import AudioFormat, AudioFrame, FrameSource, VideoFrame
 
-    video = await conn.video.publish(FrameSource(2, 1))
-    video.push_frame(VideoFrame(2, 1, bytes(8)))
-    assert rtc.frames[-1].args == (2, 1, 3, bytes(8))
+    video = await conn.video.publish(FrameSource(8, 4))
+    video.push_frame(VideoFrame(8, 4, bytes(128)))
+    assert rtc.frames[-1].args == (8, 4, 3, bytes(128))
     await video.stop()
     assert rtc.published[-1] == {"unpublished": "TR_1"}
 
@@ -858,6 +925,228 @@ async def test_frames_and_mute() -> None:
     await audio.unmute()
     await audio.push_frame(AudioFrame(48000, 2, b"\x00\x00\x00\x00"))
     assert len(rtc.frames) == count + 1, "raw bytes work too"
+
+
+def failed(err: Optional[BaseException], code: str, cause: Any = None) -> DroidHubError:
+    """Checks an error is the SDK's own, with this code, and with LiveKit's original kept as its cause."""
+    assert isinstance(err, DroidHubError), repr(err)
+    assert err.code == code, repr(err)
+    assert err.__cause__ is cause
+    return err
+
+
+EVERYTHING = ["video.publish", "audio.publish", "video.receive", "audio.receive", "data.publish"]
+
+
+async def test_livekit_refusals_are_droidhub_errors() -> None:
+    from droidhub import AudioFormat, FrameSource
+
+    rtc = FakeRtc()
+    conn = await connect_livekit(rtc, grant_with(None, can=EVERYTHING))  # type: ignore[arg-type]
+    local = rtc.room.local_participant
+    camera = await conn.video.publish(FrameSource(64, 64))
+    mic = await conn.audio.publish(AudioFormat(48000, 1))
+
+    refused = LiveKitError("engine is closed")
+    local.fails = {"publish_track": refused, "unpublish_track": refused, "publish_data": refused}
+    err = failed(await rejects(conn.data.send("t", "x")), "send_failed", refused)
+    assert err.status == 0 and "engine is closed" in err.message
+    failed(await rejects(conn.rpc.call("host", "battery")), "send_failed", refused)
+    assert conn._core.rpc._pending == {}, "a call that wasn't sent isn't left waiting"
+    failed(await rejects(conn.video.publish(FrameSource(64, 64))), "publish_failed", refused)
+    failed(await rejects(conn.audio.publish(AudioFormat(48000, 1))), "publish_failed", refused)
+    failed(await rejects(camera.stop()), "publish_failed", refused)
+    failed(await rejects(mic.stop()), "publish_failed", refused)
+
+    silent = AssertionError()
+    local.fails = {"publish_data": silent}
+    assert "AssertionError" in failed(await rejects(conn.data.send("t", "x")), "send_failed", silent).message
+    bad_argument = TypeError("expected a str")
+    local.fails = {"publish_data": bad_argument}
+    failed(await rejects(conn.data.send("t", "x", to=[5])), "invalid_request", bad_argument)  # type: ignore[list-item]
+
+    # The connection ended while LiveKit was failing: that's the reason to give.
+    local.fails = {}
+    rtc.room.disconnected_by(local, "publish_data", refused)
+    failed(await rejects(conn.data.send("t", "x")), "not_connected", refused)
+
+
+async def test_nothing_waits_on_an_ended_connection() -> None:
+    from droidhub import AudioFormat, FrameSource
+
+    rtc = FakeRtc()
+    conn = await connect_livekit(rtc, grant_with(None, can=EVERYTHING))  # type: ignore[arg-type]
+    local = rtc.room.local_participant
+    camera = await conn.video.publish(FrameSource(64, 64))
+    mic = await conn.audio.publish(AudioFormat(48000, 1))
+
+    # LiveKit never answers a publish or an unpublish that was pending when the room ended.
+    never = asyncio.get_running_loop().create_future()
+    local.fails = {"publish_track": never, "unpublish_track": never}
+    publishing = asyncio.ensure_future(rejects(conn.video.publish(FrameSource(64, 64))))
+    stopping = asyncio.ensure_future(rejects(camera.stop()))
+    await asyncio.sleep(0.01)
+    assert not publishing.done() and not stopping.done()
+    rtc.room.fire("disconnected", 4)
+    failed(await asyncio.wait_for(publishing, 1), "not_connected")
+    assert await asyncio.wait_for(stopping, 1) is None, "it's off the air: nothing failed"
+
+    # Nor one made afterwards.
+    failed(await asyncio.wait_for(rejects(conn.video.publish(FrameSource(64, 64))), 1), "not_connected")
+    failed(await asyncio.wait_for(rejects(conn.audio.publish(AudioFormat(48000, 1))), 1), "not_connected")
+    await asyncio.wait_for(camera.stop(), 1)
+    await asyncio.wait_for(mic.stop(), 1)
+    failed(await rejects(conn.rpc.call("host", "battery")), "not_connected")
+
+
+async def test_stop() -> None:
+    from droidhub import AudioFormat, AudioFrame, FrameSource
+
+    rtc = FakeRtc()
+    conn = await connect_livekit(rtc, grant_with(None))  # type: ignore[arg-type]
+    local = rtc.room.local_participant
+    camera = await conn.video.publish(FrameSource(64, 64))
+    await camera.stop()
+    await camera.stop()
+    assert local.track_publications == {}, "stopping twice is fine"
+
+    # A full reconnect publishes the track again under a new id.
+    camera = await conn.video.publish(FrameSource(64, 64))
+    ((_old, publication),) = local.track_publications.items()
+    publication.sid = "TR_republished"
+    local.track_publications = {"TR_republished": publication}
+    await camera.stop()
+    assert local.track_publications == {} and rtc.published[-1] == {"unpublished": "TR_republished"}
+
+    mic = await conn.audio.publish(AudioFormat(48000, 1))
+    await mic.stop()
+    source = rtc.audio_sources[-1]
+    assert source.closed
+    await mic.mute()  # LiveKit fails an assertion on a closed source
+    await mic.unmute()
+    frames = len(rtc.frames)
+    await mic.push_frame(AudioFrame(48000, 1, bytes(960)))
+    await mic.stop()
+    assert len(rtc.frames) == frames, "nothing goes out after stop()"
+
+    # It couldn't be unpublished: it's silent all the same, and stop() can be tried again.
+    mic = await conn.audio.publish(AudioFormat(48000, 1))
+    local.fails = {"unpublish_track": LiveKitError("timed out")}
+    err = await rejects(mic.stop())
+    assert isinstance(err, DroidHubError) and err.code == "publish_failed" and rtc.audio_sources[-1].closed
+    local.fails = {}
+    await mic.stop()
+    assert local.track_publications == {}
+
+
+async def test_bad_frames_and_formats() -> None:
+    from droidhub import AudioFormat, AudioFrame, FrameSource, VideoFrame
+
+    rtc = FakeRtc()
+    conn = await connect_livekit(rtc, grant_with(None, can=EVERYTHING))  # type: ignore[arg-type]
+    # WebRTC aborts the process on these: they must never reach it.
+    for width, height in ((0, 0), (-1, 5), (3, 64), (64, 3)):
+        failed(await rejects(conn.video.publish(FrameSource(width, height))), "invalid_request")
+    for rate, channels in ((0, 1), (48000, 0), (48000, -1)):
+        failed(await rejects(conn.audio.publish(AudioFormat(rate, channels))), "invalid_request")
+    assert rtc.sources == [] and rtc.published == []
+
+    camera = await conn.video.publish(FrameSource(4, 4))
+    for frame in (VideoFrame(0, 0, b""), VideoFrame(3, 4, bytes(48)), VideoFrame(4, 4, [0] * 64)):  # type: ignore[arg-type]
+        with pytest.raises(DroidHubError) as caught:
+            camera.push_frame(frame)
+        assert caught.value.code == "invalid_request"
+    assert rtc.frames == []
+    mic = await conn.audio.publish(AudioFormat(48000, 1))
+    err = await rejects(mic.push_frame(AudioFrame(48000, 1, [0] * 480)))
+    assert isinstance(err, DroidHubError) and err.code == "invalid_request" and isinstance(err.__cause__, TypeError)
+
+
+async def test_reading_failures() -> None:
+    rtc = FakeRtc()
+    conn = await connect_livekit(rtc, grant_with(None, can=EVERYTHING))  # type: ignore[arg-type]
+    host = FakeParticipant("host")
+    for kind, sid in ((FakeRtc.TrackKind.KIND_VIDEO, "TR_v"), (FakeRtc.TrackKind.KIND_AUDIO, "TR_a")):
+        track = type("Track", (), {"kind": kind})()
+        rtc.room.fire("track_subscribed", track, FakePublication(sid, kind), host)
+    video, sound = conn.video.streams()[0], conn.audio.streams()[0]
+
+    rtc.stream_failure = ValueError("Value out of range: -1")
+    failed(await rejects(sound.frames(sample_rate=-1).__anext__()), "invalid_request", rtc.stream_failure)
+    # What LiveKit does once the room is gone.
+    await conn.disconnect()
+    rtc.stream_failure = AssertionError()
+    failed(await rejects(video.frames().__anext__()), "not_connected", rtc.stream_failure)
+    failed(await rejects(sound.frames().__anext__()), "not_connected", rtc.stream_failure)
+
+
+async def test_joining_and_leaving_failures(caplog: pytest.LogCaptureFixture) -> None:
+    refused = LiveKitError("401 Unauthorized")
+    rtc = FakeRtc()
+    rtc.connect_failure = refused
+    err = failed(await rejects(connect_livekit(rtc, grant_with(None))), "connect_failed", refused)  # type: ignore[arg-type]
+    assert "401 Unauthorized" in err.message
+
+    # Joined, then LiveKit failed: the room isn't left behind, connected.
+    rtc = FakeRtc()
+    broken = FakePublication("TR_v", FakeRtc.TrackKind.KIND_VIDEO)
+    subscribing = AssertionError()
+
+    def fail(_value: bool) -> None:
+        raise subscribing
+
+    broken.set_subscribed = fail  # type: ignore[method-assign]
+    host = FakeParticipant("host")
+    host.track_publications = {"v": broken}
+    rtc.already_there = {"host": host}
+    failed(await rejects(connect_livekit(rtc, grant_with(None, can=["video.receive"]))), "connect_failed", subscribing)  # type: ignore[arg-type]
+    assert rtc.room.left == 1
+
+    # disconnect() always ends the connection, so `async with` never hides the app's own error.
+    rtc = FakeRtc()
+    conn = await connect_livekit(rtc, grant_with(None))  # type: ignore[arg-type]
+    rtc.room.disconnect_failure = RuntimeError("the native runtime cannot be used across fork()")
+    with pytest.raises(KeyError):
+        async with conn:
+            raise KeyError("the app's")
+    assert conn.state == "disconnected" and "leaving the room failed" in caplog.text
+
+
+async def test_data_limits() -> None:
+    rtc = FakeRtc()
+    conn = await connect_livekit(rtc, grant_with(None, can=["data.publish"]))  # type: ignore[arg-type]
+    await conn.data.send("t" * 128, b"x" * 15360)
+    await conn.data.send("é" * 128, "é" * 7680)
+    assert len(rtc.sent) == 2 and len(rtc.sent[1]["data"]) == 15360, "a topic counts characters, a payload bytes"
+
+    for payload in (b"x" * 15361, "é" * 7681, bytearray(20000), memoryview(bytes(70000))):
+        for reliable in (True, False):
+            err = failed(await rejects(conn.data.send("t", payload, reliable=reliable)), "payload_too_large")
+            assert err.status == 413
+    for topic in ("", "t" * 129, None, 5):
+        failed(await rejects(conn.data.send(topic, "x")), "invalid_request")  # type: ignore[arg-type]
+    failed(await rejects(conn.rpc.call("host", "print", "x" * 15360)), "payload_too_large")
+    assert len(rtc.sent) == 2, "refused before anything is sent"
+
+    # An older reason to refuse still wins (DATA-5).
+    rtc.room.fire("room_metadata_changed", "", json.dumps({"droidhub": {"estop": {"at": "t1", "reason": None}}}))
+    failed(await rejects(conn.data.send("", b"x" * 15361)), "estopped")
+
+
+async def test_rpc_answer_too_large() -> None:
+    caller, device = linked_pair()
+    device.rpc.handle("photo", lambda payload, ctx: "x" * payload)
+    assert len(await caller.rpc.call("device", "photo", 15000)) == 15000
+    err = await rejects(caller.rpc.call("device", "photo", 15360, timeout_ms=1000))
+    assert isinstance(err, DroidHubError) and err.code == "payload_too_large", "not a silent rpc_timeout"
+    assert "photo" in err.message
+
+    def fail(_payload: Any, _ctx: Any) -> Any:
+        raise DroidHubError("jammed", "x" * 20000)
+
+    device.rpc.handle("fail", fail)
+    err = await rejects(caller.rpc.call("device", "fail", timeout_ms=1000))
+    assert isinstance(err, DroidHubError) and err.code == "payload_too_large"
 
 
 async def test_capability_refusals_and_data() -> None:
@@ -878,7 +1167,8 @@ async def test_capability_refusals_and_data() -> None:
         "destination_identities": ["host"],
     }
     await conn.data.send("pointer", b"\x01")
-    assert rtc.sent[-1]["reliable"] is True and rtc.sent[-1]["destination_identities"] is None
+    assert rtc.sent[-1]["reliable"] is True
+    assert rtc.sent[-1]["destination_identities"] == [], "everyone; LiveKit before 1.4.0 can't take None"
 
     estops: List[Any] = []
     conn.on("estop", estops.append)

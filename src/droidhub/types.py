@@ -645,6 +645,9 @@ class HlsSettings(TypedDict, total=False):
     """Default: 128."""
     segmentSeconds: HlsSegmentSeconds
     """Default: 1."""
+    keep: bool
+    """Keep recordings until you delete them, billed as storage. When off, a recording is deleted a
+    day after it's written. Turning it on needs a card on file (``card_required``). Default: False."""
 
 
 class RoomBehaviour(TypedDict, total=False):

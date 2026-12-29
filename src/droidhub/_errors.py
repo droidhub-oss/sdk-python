@@ -18,8 +18,8 @@ __all__ = ["DroidHubError"]
 #   key_expiring             403: the API key expires within a day
 #   invalid_request          400
 #   not_found                404
-#   not_connected            404: nobody with that identity is connected
-#   payload_too_large        413
+#   not_connected            404: nobody with that identity is connected (status 0: this connection has ended)
+#   payload_too_large        413: a data message over 15 KiB (from the SDK too, before sending)
 #   rate_limited             429, with retry_after
 #   estopped                 409: the room is e-stopped
 #   room_full                409: the room has all the connections its settings allow
@@ -36,6 +36,7 @@ __all__ = ["DroidHubError"]
 #   already_invited          409
 #   no_owner                 409
 #   too_many_invitations     409: the organisation's pending-invitation limit
+#   member_limit_reached     409: members and waiting invitations fill the plan's members
 #   already_rolled           409: that key was rolled already; roll its replacement
 #   usage_limit_reached      402: the organisation used its plan's included minutes this month
 #   spend_cap_reached        402: the organisation reached its spend cap this month
@@ -52,6 +53,8 @@ __all__ = ["DroidHubError"]
 #   unsupported              not in this runtime (browser-only features)
 #   unsupported_transport    the server wants a newer SDK
 #   connect_failed           the room couldn't be joined
+#   publish_failed           the media connection refused to publish, or to stop publishing
+#   send_failed              the media connection refused a message
 #   invalid_signature        401: a webhook that doesn't match its secret
 #   rpc_timeout              the other side didn't answer
 #   rpc_unknown_method       the other side doesn't handle the method

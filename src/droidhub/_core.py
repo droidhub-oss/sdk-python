@@ -120,11 +120,14 @@ RESERVED_TOPIC_PREFIX = "dh."
 
 
 def is_reserved_topic(topic: str) -> bool:
-    return topic.startswith(RESERVED_TOPIC_PREFIX)
+    return isinstance(topic, str) and topic.startswith(RESERVED_TOPIC_PREFIX)
 
 
-"""Reserved topic RPC travels on; "*" listeners don't see it."""
 DEFAULT_RPC_TIMEOUT_MS = 10_000.0
+
+# DATA-3: what one message may carry, on every DroidHub SDK and the API.
+MAX_TOPIC_LENGTH = 128
+MAX_PAYLOAD_BYTES = 15 * 1024
 
 
 @dataclass
@@ -248,7 +251,14 @@ class Rpc:
                 }
         # Without data.publish (or while e-stopped) there's no way to answer: the caller times out.
         try:
-            await self._send(sender, response)
+            try:
+                await self._send(sender, response)
+            except DroidHubError as err:
+                if err.code != "payload_too_large":
+                    raise
+                # Say so instead of leaving the caller to its timeout.
+                error = {"code": err.code, "message": f"The answer to {method} is too large. {err.message}"}
+                await self._send(sender, {"rpc": 1, "kind": "res", "id": request["id"], "ok": False, "error": error})
         except Exception:
             pass
 
@@ -352,9 +362,14 @@ class ConnectionCore:
         require_capability(self.can, "data.publish")
         if self.estop:
             raise DroidHubError("estopped", "The room is e-stopped: nobody can send data until it's cleared.", 409)
-        await self._send_data(
-            topic, to_bytes(payload), list(to) if to is not None else None, True if reliable is None else reliable
-        )
+        if not isinstance(topic, str) or not 1 <= len(topic) <= MAX_TOPIC_LENGTH:
+            raise DroidHubError("invalid_request", f"A topic is 1 to {MAX_TOPIC_LENGTH} characters.")
+        data = to_bytes(payload)
+        if len(data) > MAX_PAYLOAD_BYTES:
+            raise DroidHubError(
+                "payload_too_large", f"A message is at most 15 KiB; this one is {len(data)} bytes.", 413
+            )
+        await self._send_data(topic, data, list(to) if to is not None else None, True if reliable is None else reliable)
 
     def receive(self, message: DataMessage) -> None:
         if message.topic == RPC_TOPIC:

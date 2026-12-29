@@ -7,14 +7,18 @@ never needs it.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+from contextlib import contextmanager
 from typing import (
     TYPE_CHECKING,
     Any,
     AsyncIterator,
+    Awaitable,
     Callable,
     Dict,
+    Iterator,
     List,
     Mapping,
     Optional,
@@ -40,6 +44,7 @@ from ._connection import (
 from ._core import ConnectionCore, MediaPermission, data_message, participant_from, require_capability
 from ._errors import DroidHubError
 from ._failsafe import DeviceFailsafe
+from ._hub import logger
 from ._media import AudioPlan, VideoPlan, _round, audio_plan, video_plan
 
 if TYPE_CHECKING:
@@ -47,6 +52,7 @@ if TYPE_CHECKING:
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 _H = TypeVar("_H", bound=RpcHandler)
+_T = TypeVar("_T")
 
 __all__ = ["LiveKitConnection", "audio_publish_options", "connect_livekit", "video_publish_options"]
 
@@ -106,11 +112,12 @@ register_transport("livekit", _adapter)
 
 async def connect_livekit(rtc: Any, grant: ConnectionGrant) -> LiveKitConnection:
     """Join a room with this ``livekit.rtc`` module (the tests hand in a stand-in)."""
-    room = rtc.Room()
-    # Listen before joining: tracks already in the room are subscribed as the
-    # join completes, and their events would be missed otherwise.
-    connection = LiveKitConnection(rtc, room, grant)
+    room: Any = None
     try:
+        room = rtc.Room()
+        # Listen before joining: tracks already in the room are subscribed as the
+        # join completes, and their events would be missed otherwise.
+        connection = LiveKitConnection(rtc, room, grant)
         # The connection subscribes to each kind it may receive (_subscriptions()),
         # and follows its capabilities when they change.
         await room.connect(
@@ -118,48 +125,79 @@ async def connect_livekit(rtc: Any, grant: ConnectionGrant) -> LiveKitConnection
             grant["transport"]["token"],
             rtc.RoomOptions(auto_subscribe=False, dynacast=False),
         )
+        connection._joined()
     except Exception as err:
-        raise DroidHubError("connect_failed", f"Couldn't join the room: {err}") from err
-    connection._joined()
+        if room is not None:
+            await _leave(room)  # it may have joined before something failed
+        raise DroidHubError("connect_failed", f"Couldn't join the room: {_reason_of(err)}") from err
     return connection
+
+
+async def _leave(room: Any) -> None:
+    """Leave a room. There's nothing an app can do about a failure here, so it's logged, not raised."""
+    try:
+        await room.disconnect()
+    except Exception:
+        logger.warning("[droidhub] leaving the room failed", exc_info=True)
+
+
+def _reason_of(err: BaseException) -> str:
+    """What an exception says; its name when it says nothing (LiveKit's assertions)."""
+    return str(err) or type(err).__name__
 
 
 # ------------------------------------------------------------ media handles
 
+# WebRTC aborts the whole process on a frame with a side shorter than this.
+_MIN_SIDE = 4
+
+
+def _check_size(width: float, height: float) -> None:
+    if width < _MIN_SIDE or height < _MIN_SIDE:
+        raise DroidHubError(
+            "invalid_request", f"Video frames are at least {_MIN_SIDE}x{_MIN_SIDE} pixels, not {width}x{height}."
+        )
+
 
 class _LocalVideo:
-    def __init__(self, rtc: Any, conn: LiveKitConnection, name: str, source: Any, sid: Optional[str]) -> None:
+    def __init__(self, rtc: Any, conn: LiveKitConnection, name: str, source: Any, publication: Any) -> None:
         self._rtc = rtc
         self._conn = conn
         self._source = source
-        self._sid = sid
+        self._publication = publication
         self.name = name
 
     def push_frame(self, frame: VideoFrame) -> None:
         """Send one frame (RGBA). Frames go out as fast as you push them."""
-        data = (
-            frame.data if isinstance(frame.data, (bytes, bytearray, memoryview)) else memoryview(frame.data).cast("B")
-        )
         try:
+            _check_size(frame.width, frame.height)
+            data = (
+                frame.data
+                if isinstance(frame.data, (bytes, bytearray, memoryview))
+                else memoryview(frame.data).cast("B")
+            )
             self._source.capture_frame(
                 self._rtc.VideoFrame(frame.width, frame.height, self._rtc.VideoBufferType.RGBA, data)
             )
-        except ValueError as err:
-            raise DroidHubError("invalid_request", str(err)) from err
+        except DroidHubError:
+            raise
+        except Exception as err:
+            raise DroidHubError("invalid_request", _reason_of(err)) from err
 
     async def stop(self) -> None:
-        if self._sid:
-            await self._conn._local.unpublish_track(self._sid)
+        """Unpublish. Does nothing once it's stopped or the connection has ended."""
+        await self._conn._unpublish(self._publication, "video")
 
 
 class _LocalAudio:
-    def __init__(self, rtc: Any, conn: LiveKitConnection, fmt: AudioFormat, source: Any, sid: Optional[str]) -> None:
+    def __init__(self, rtc: Any, conn: LiveKitConnection, fmt: AudioFormat, source: Any, publication: Any) -> None:
         self._rtc = rtc
         self._conn = conn
         self._format = fmt
         self._source = source
-        self._sid = sid
+        self._publication = publication
         self._muted = False
+        self._stopped = False
 
     @property
     def muted(self) -> bool:
@@ -174,33 +212,45 @@ class _LocalAudio:
                 "invalid_request",
                 f"This audio was published as {rate} Hz, {channels} channel(s); push frames in that format.",
             )
-        if self._muted:
+        if self._muted or self._stopped:
             return
-        view = memoryview(frame.samples)
-        data = view.cast("B") if view.format != "B" else view
-        per_channel = (data.nbytes // 2) // channels
-        await self._source.capture_frame(self._rtc.AudioFrame(data, rate, channels, per_channel))
+        try:
+            view = memoryview(frame.samples)
+            data = view.cast("B") if view.format != "B" else view
+            per_channel = (data.nbytes // 2) // channels
+            await self._source.capture_frame(self._rtc.AudioFrame(data, rate, channels, per_channel))
+        except Exception as err:
+            raise DroidHubError("invalid_request", _reason_of(err)) from err
 
     async def mute(self) -> None:
         """Stop sending sound without unpublishing. Frames pushed meanwhile are dropped."""
         self._muted = True
-        self._source.clear_queue()
+        if self._stopped:
+            return
+        try:
+            self._source.clear_queue()
+        except Exception:
+            pass  # up to a second of queued sound plays out; everything after it is dropped
 
     async def unmute(self) -> None:
         self._muted = False
 
     async def stop(self) -> None:
-        if self._sid:
-            await self._conn._local.unpublish_track(self._sid)
+        """Unpublish. Does nothing once it's stopped or the connection has ended."""
+        self._stopped = True
         try:
-            await self._source.aclose()
-        except Exception:
-            pass
+            await self._conn._unpublish(self._publication, "sound")
+        finally:
+            try:
+                await self._source.aclose()
+            except Exception:
+                pass
 
 
 class _RemoteVideo:
-    def __init__(self, rtc: Any, track: Any, sender: str, name: str) -> None:
+    def __init__(self, rtc: Any, conn: LiveKitConnection, track: Any, sender: str, name: str) -> None:
         self._rtc = rtc
+        self._conn = conn
         self._track = track
         self.from_ = sender
         """Identity of the connection publishing it."""
@@ -210,14 +260,20 @@ class _RemoteVideo:
         return f"RemoteVideo(from_={self.from_!r}, name={self.name!r})"
 
     async def frames(self) -> AsyncIterator[VideoFrame]:
-        """The frames as they arrive, in RGBA. Stopping the loop early closes the native stream."""
+        """
+        The frames as they arrive, in RGBA. Stopping the loop early closes the
+        native stream. The loop doesn't end when the sender stops publishing:
+        no more frames come. ``conn.video.on("ended", ...)`` says so.
+        """
         rtc = self._rtc
-        stream = rtc.VideoStream(self._track, format=rtc.VideoBufferType.RGBA)
+        with self._conn._livekit_errors("invalid_request", "Couldn't read this video"):
+            stream = rtc.VideoStream(self._track, format=rtc.VideoBufferType.RGBA)
         try:
             async for event in stream:
                 frame = event.frame
                 if frame.type != rtc.VideoBufferType.RGBA:
-                    frame = frame.convert(rtc.VideoBufferType.RGBA)
+                    with self._conn._livekit_errors("invalid_request", "Couldn't read this video"):
+                        frame = frame.convert(rtc.VideoBufferType.RGBA)
                 yield VideoFrame(width=frame.width, height=frame.height, data=frame.data, format="rgba")
         finally:
             try:
@@ -230,8 +286,9 @@ class _RemoteVideo:
 
 
 class _RemoteAudio:
-    def __init__(self, rtc: Any, track: Any, sender: str) -> None:
+    def __init__(self, rtc: Any, conn: LiveKitConnection, track: Any, sender: str) -> None:
         self._rtc = rtc
+        self._conn = conn
         self._track = track
         self.from_ = sender
         """Identity of the connection publishing it."""
@@ -242,7 +299,8 @@ class _RemoteAudio:
     async def frames(self, sample_rate: int = 48000, channels: int = 1) -> AsyncIterator[AudioFrame]:
         """The sound as it arrives, as 16-bit PCM. Default: 48000 Hz, mono. Stopping the
         loop early closes the native stream."""
-        stream = self._rtc.AudioStream(self._track, sample_rate=sample_rate, num_channels=channels)
+        with self._conn._livekit_errors("invalid_request", "Couldn't read this sound"):
+            stream = self._rtc.AudioStream(self._track, sample_rate=sample_rate, num_channels=channels)
         try:
             async for event in stream:
                 frame = event.frame
@@ -451,7 +509,9 @@ class LiveKitConnection:
         self._sounds: Dict[str, _RemoteAudio] = {}
 
         async def send_data(topic: str, data: bytes, to: Optional[List[str]], reliable: bool) -> None:
-            await self._local.publish_data(data, reliable=reliable, topic=topic, destination_identities=to)
+            with self._livekit_errors("send_failed", "Couldn't send"):
+                # A list, not None: LiveKit before 1.4.0 can't take None. Empty means everyone.
+                await self._local.publish_data(data, reliable=reliable, topic=topic, destination_identities=to or [])
 
         core = self._core = ConnectionCore(dict(grant), send_data)
 
@@ -584,7 +644,7 @@ class LiveKitConnection:
         return on_or_decorate(lambda fn: self._core.events.on(event, fn), handler)
 
     async def disconnect(self) -> None:
-        await self._room.disconnect()
+        await _leave(self._room)
         self._core.link("disconnected", "client")
 
     # ----------------------------------------------------------- internals
@@ -598,9 +658,67 @@ class LiveKitConnection:
     @property
     def _local(self) -> Any:
         local = self._local_or_none()
-        if local is None:
+        if local is None or self._core.state == "disconnected":
             raise DroidHubError("not_connected", "This connection has ended.")
         return local
+
+    @contextmanager
+    def _livekit_errors(self, code: str, what: str) -> Iterator[None]:
+        """
+        LiveKit's errors as the SDK's own, with the original as ``__cause__``:
+        ``not_connected`` once the connection has ended, ``invalid_request`` for
+        an argument LiveKit can't take, else ``code``.
+        """
+        try:
+            yield
+        except DroidHubError:
+            raise
+        except Exception as err:
+            if self._core.state == "disconnected":
+                raise DroidHubError("not_connected", "This connection has ended.") from err
+            if isinstance(err, (TypeError, ValueError)):
+                code = "invalid_request"
+            raise DroidHubError(code, f"{what}: {_reason_of(err)}") from err
+
+    async def _answered(self, request: Awaitable[_T]) -> _T:
+        """
+        LiveKit's answer to a publish or an unpublish. LiveKit stops listening
+        when the connection ends, and the request would then wait forever: it
+        fails with ``not_connected`` instead.
+        """
+        ended: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+
+        def on_ended(_reason: Any = None) -> None:
+            if not ended.done():
+                ended.set_result(None)
+
+        off = self._core.events.on("disconnected", on_ended)
+        answer = asyncio.ensure_future(request)
+        waiting: List[asyncio.Future[Any]] = [answer, ended]
+        try:
+            await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+            if not answer.done():
+                raise DroidHubError("not_connected", "This connection has ended.")
+            return answer.result()
+        finally:
+            off()
+            answer.cancel()
+
+    async def _unpublish(self, publication: Any, what: str) -> None:
+        """Take a track off the air; nothing to do when it already is, or when the connection has ended."""
+        if self._core.state == "disconnected":
+            return
+        local = self._local
+        # Read the id now: a full reconnect publishes the track again under a new one.
+        sid = getattr(publication, "sid", None)
+        if not sid or sid not in local.track_publications:
+            return
+        try:
+            with self._livekit_errors("publish_failed", f"Couldn't stop the {what}"):
+                await self._answered(local.unpublish_track(sid))
+        except DroidHubError as err:
+            if err.code != "not_connected":
+                raise
 
     def _reason(self, reason: Any) -> str:
         if reason is None:
@@ -649,7 +767,7 @@ class LiveKitConnection:
         if key in self._remote:
             return
         owner = self._to_participant(participant)
-        video = _RemoteVideo(self._rtc, track, owner.identity, owner.video or publication.name or "main")
+        video = _RemoteVideo(self._rtc, self, track, owner.identity, owner.video or publication.name or "main")
         self._remote[key] = video
         self._core.videos.emit("stream", video)
 
@@ -657,7 +775,7 @@ class LiveKitConnection:
         key = publication.sid or participant.identity
         if key in self._sounds:
             return
-        sound = _RemoteAudio(self._rtc, track, participant.identity)
+        sound = _RemoteAudio(self._rtc, self, track, participant.identity)
         self._sounds[key] = sound
         self._core.audios.emit("stream", sound)
 
@@ -665,22 +783,24 @@ class LiveKitConnection:
         require_capability(self._core.can, "video.publish")
         width, height = _size(source)
         plan = video_plan((self._core.media or {}).get("video"), **options)
-        rtc = self._rtc
+        rtc, local = self._rtc, self._local
         name = self._grant.get("video") or "main"
-        video_source = rtc.VideoSource(width, height)
-        track = rtc.LocalVideoTrack.create_video_track(name, video_source)
-        publication = await self._local.publish_track(track, video_publish_options(rtc, plan))
-        return _LocalVideo(rtc, self, name, video_source, getattr(publication, "sid", None))
+        with self._livekit_errors("publish_failed", "Couldn't publish the video"):
+            video_source = rtc.VideoSource(width, height)
+            track = rtc.LocalVideoTrack.create_video_track(name, video_source)
+            publication = await self._answered(local.publish_track(track, video_publish_options(rtc, plan)))
+        return _LocalVideo(rtc, self, name, video_source, publication)
 
     async def _publish_audio(self, source: Any, **options: Any) -> _LocalAudio:
         require_capability(self._core.can, "audio.publish")
         fmt = _format(source)
         plan = audio_plan((self._core.media or {}).get("audio"), **options)
-        rtc = self._rtc
-        audio_source = rtc.AudioSource(fmt.sample_rate, fmt.channels)
-        track = rtc.LocalAudioTrack.create_audio_track("audio", audio_source)
-        publication = await self._local.publish_track(track, audio_publish_options(rtc, plan))
-        return _LocalAudio(rtc, self, fmt, audio_source, getattr(publication, "sid", None))
+        rtc, local = self._rtc, self._local
+        with self._livekit_errors("publish_failed", "Couldn't publish the sound"):
+            audio_source = rtc.AudioSource(fmt.sample_rate, fmt.channels)
+            track = rtc.LocalAudioTrack.create_audio_track("audio", audio_source)
+            publication = await self._answered(local.publish_track(track, audio_publish_options(rtc, plan)))
+        return _LocalAudio(rtc, self, fmt, audio_source, publication)
 
 
 def _field(source: Any, *names: str) -> Any:
@@ -699,6 +819,7 @@ def _size(source: Any) -> Tuple[int, int]:
             "invalid_request",
             "In Python, publish frames: video.publish(FrameSource(width, height)), then push_frame() for each frame.",
         )
+    _check_size(width, height)
     return width, height
 
 
@@ -709,6 +830,8 @@ def _format(source: Any) -> AudioFormat:
             "invalid_request",
             "In Python, publish raw sound: audio.publish(AudioFormat(sample_rate, channels)), then push_frame() for each frame.",
         )
+    if rate <= 0 or channels <= 0:
+        raise DroidHubError("invalid_request", "Sound needs a sample_rate and channels above 0.")
     return AudioFormat(sample_rate=rate, channels=channels)
 
 

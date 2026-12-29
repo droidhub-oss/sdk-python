@@ -12,6 +12,9 @@ This is the Python twin of [`@droidhub/sdk`](https://github.com/droidhub-oss/sdk
 throughout and runs on Python 3.9 and later. The transport underneath is WebRTC
 (LiveKit) today; nothing about it leaks into your code.
 
+The Python examples below are whole programs: paste one into a file and run it.
+They read their keys and ids from environment variables.
+
 ```sh
 pip install droidhub           # servers: rooms, keys, your organisation, webhooks
 pip install "droidhub[rtc]"    # apps that join rooms: devices, bots, recorders
@@ -27,8 +30,8 @@ Every client takes one key, and its permissions decide what works.
 
 - **API key** (`dh_api_…`): belongs to your organisation and acts for it
   within its scopes. Create one in the dashboard or with `dh.org.keys.create`.
-  Keep it on your server. Tick **Server key** (or pass `server=True`) and it
-  has no rate limit.
+  Keep it on your server. Tick **No rate limit** when you create one in the
+  dashboard (or pass `server=True`) and it has none.
 - **Stream key** (`dh_sk_…`): bound to one room, optionally to one identity,
   optionally with an expiry. It says what a connection may do:
   `video.publish`, `video.receive`, `audio.publish`, `audio.receive`,
@@ -38,52 +41,105 @@ Every client takes one key, and its permissions decide what works.
 
 ## A remote desktop in three parts
 
-Your server makes the room and mints a key for each side:
+Your server makes the room and mints a key for each side. This prints the
+variables the other two read:
 
 ```python
+import asyncio
 import os
+
 from droidhub import DroidHub
 
-dh = DroidHub(os.environ["DROIDHUB_API_KEY"])
 
-room = await dh.room.create(name="Support session 42")
-host = await dh.room(room["id"]).keys.create(identity="host-laptop", can=["video.publish"], expires_in="1h")
-viewer = await dh.room(room["id"]).keys.create(identity="agent-7", can=["video.receive", "data.publish"], expires_in="1h")
-# Send host["streamKey"] to the host app and viewer["streamKey"] to the viewer.
+async def main():
+    async with DroidHub(os.environ["DROIDHUB_API_KEY"]) as dh:
+        room = await dh.room.create(name="Support session 42")
+        keys = dh.room(room["id"]).keys
+        host = await keys.create(identity="host-laptop", can=["video.publish"], expires_in="1h")
+        viewer = await keys.create(identity="agent-7", can=["video.receive", "data.publish"], expires_in="1h")
+    print(f"export ROOM_ID={room['id']}")
+    print(f"export HOST_KEY={host['streamKey']}")
+    print(f"export VIEWER_KEY={viewer['streamKey']}")
+
+
+asyncio.run(main())
 ```
 
 The host (a Python app) publishes its screen and moves its mouse:
 
 ```python
+import asyncio
+import os
+
 from droidhub import DroidHub, FrameSource, VideoFrame
 
-conn = await DroidHub(host_stream_key).room(room_id).connect()
+WIDTH, HEIGHT = 1280, 720
 
-screen = await conn.video.publish(FrameSource(1280, 720))
 
-async def stream_screen():
-    while True:
-        screen.push_frame(VideoFrame(1280, 720, capture_screen_as_rgba()))
-        await asyncio.sleep(1 / 30)
+def capture_screen(shade):
+    """Your screen goes here, as RGBA: 4 bytes per pixel."""
+    return bytes([shade, 80, 160, 255]) * (WIDTH * HEIGHT)
 
-@conn.data.on("pointer")
-def on_pointer(message):
-    p = message.json()
-    move_mouse(p["x"], p["y"], p["buttons"])
+
+async def main():
+    dh = DroidHub(os.environ["HOST_KEY"])
+    async with await dh.room(os.environ["ROOM_ID"]).connect() as conn:
+
+        @conn.data.on("pointer")
+        def on_pointer(message):
+            pointer = message.json()
+            print("Move the mouse to", pointer["x"], pointer["y"])
+
+        screen = await conn.video.publish(FrameSource(WIDTH, HEIGHT))
+        shade = 0
+        while conn.state != "disconnected":
+            screen.push_frame(VideoFrame(WIDTH, HEIGHT, capture_screen(shade)))
+            shade = (shade + 1) % 256
+            await asyncio.sleep(1 / 30)
+
+
+asyncio.run(main())
 ```
 
 The viewer can be a browser on `@droidhub/sdk`, or Python:
 
 ```python
-conn = await DroidHub(viewer_stream_key).room(room_id).connect()
+import asyncio
+import json
+import os
 
-@conn.video.on("stream")
-async def on_screen(video):
-    async for frame in video.frames():  # RGBA, frame.width × frame.height
-        show(frame.data)
+from droidhub import DroidHub
 
-await conn.data.send("pointer", json.dumps({"x": 0.5, "y": 0.25, "buttons": 1}), reliable=False)
+
+async def show(video):
+    async for frame in video.frames():  # RGBA, in frame.data
+        print(f"{video.from_}: {frame.width}x{frame.height}")
+
+
+async def main():
+    dh = DroidHub(os.environ["VIEWER_KEY"])
+    async with await dh.room(os.environ["ROOM_ID"]).connect() as conn:
+        readers = {}
+
+        @conn.video.on("stream")
+        def started(video):
+            readers[video] = asyncio.create_task(show(video))
+
+        @conn.video.on("ended")
+        def ended(video):
+            readers.pop(video).cancel()
+
+        while conn.state != "disconnected":
+            await conn.data.send("pointer", json.dumps({"x": 0.5, "y": 0.25}), reliable=False)
+            await asyncio.sleep(1)
+
+
+asyncio.run(main())
 ```
+
+`frames()` doesn't end when a camera stops: it goes quiet, and the loop keeps
+waiting. Read each stream in its own task and cancel it on `"ended"`, as above.
+A camera that comes back arrives as a new `"stream"`.
 
 When the session ends, `await dh.keys.revoke(host["key"]["id"])` disconnects
 the host at once.
@@ -98,16 +154,34 @@ Talking needs `audio.publish`; listening needs `audio.receive`. Sound is 16-bit
 PCM in and out, for speech synthesis, transcription or recording:
 
 ```python
-from droidhub import AudioFormat, AudioFrame
+import asyncio
+import math
+import os
+from array import array
 
-speaker = await conn.audio.publish(AudioFormat(sample_rate=48000, channels=1))
-async for samples in synthesize(text):  # array("h"), a numpy int16 array, or raw bytes
-    await speaker.push_frame(AudioFrame(48000, 1, samples))  # paced in real time
+from droidhub import AudioFormat, AudioFrame, DroidHub
 
-@conn.audio.on("stream")
-async def on_sound(sound):
+RATE = 48000
+# 20 ms of a 400 Hz tone. Speech goes here: array("h"), a numpy int16 array, or raw bytes.
+TONE = array("h", (int(8000 * math.sin(math.tau * 400 * i / RATE)) for i in range(960)))
+
+
+async def listen(sound):
     async for frame in sound.frames():  # 48 kHz mono by default
-        transcribe(frame.samples)  # a memoryview of int16
+        print(sound.from_, "sent", len(frame.samples), "samples")  # a memoryview of int16
+
+
+async def main():
+    can = ["audio.publish", "audio.receive"]
+    async with DroidHub(os.environ["DROIDHUB_API_KEY"]) as dh:
+        async with await dh.room(os.environ["ROOM_ID"]).connect(identity="assistant", can=can) as conn:
+            conn.audio.on("stream", listen)
+            speaker = await conn.audio.publish(AudioFormat(sample_rate=RATE, channels=1))
+            while conn.state != "disconnected":
+                await speaker.push_frame(AudioFrame(RATE, 1, TONE))  # paced in real time
+
+
+asyncio.run(main())
 ```
 
 `mute()` drops frames until `unmute()`; `stop()` unpublishes. Your server mutes
@@ -125,14 +199,28 @@ A room inherits its organisation's settings, which inherit the platform
 defaults (720p at 30 fps, speech-quality audio).
 
 ```python
-# Every room in the organisation
-await dh.org.settings.update({"video": {"resolution": "1080p", "codec": "h264"}})
+import asyncio
+import os
 
-# One room. None goes back to inheriting.
-await dh.room(room_id).settings.update({"audio": {"quality": "music"}, "video": {"codec": None}})
+from droidhub import DroidHub
 
-# A new room, set up at once
-await dh.room.create(name="Studio", settings={"video": {"framerate": 60, "priority": "framerate"}})
+
+async def main():
+    async with DroidHub(os.environ["DROIDHUB_API_KEY"]) as dh:
+        # Every room in the organisation
+        await dh.org.settings.update({"video": {"resolution": "1080p", "codec": "h264"}})
+
+        # A new room, set up at once
+        settings = {"video": {"framerate": 60, "priority": "framerate"}}
+        room = await dh.room.create(name="Studio", settings=settings)
+
+        # One room. None goes back to inheriting.
+        patch = {"audio": {"quality": "music"}, "video": {"framerate": None}}
+        result = await dh.room(room["id"]).settings.update(patch)
+        print(result["settings"]["video"], result["overrides"])
+
+
+asyncio.run(main())
 ```
 
 `get()` and `update()` return `{"settings", "overrides"}`: the effective
@@ -143,10 +231,24 @@ A connection receives its room's settings as `conn.media`, and `publish()`
 applies them. Pass options to override them for one publish:
 
 ```python
-conn = await dh.room(room_id).connect(identity="kiosk", can=["video.publish"])
-conn.media["video"]  # {"resolution": "1080p", "width": 1920, "height": 1080, "framerate": 30, "maxBitrateKbps": 3000, ...}
+import asyncio
+import os
 
-await conn.video.publish(FrameSource(1280, 720), framerate=15, priority="resolution")
+from droidhub import DroidHub, FrameSource, VideoFrame
+
+
+async def main():
+    async with DroidHub(os.environ["DROIDHUB_API_KEY"]) as dh:
+        room = dh.room(os.environ["ROOM_ID"])
+        async with await room.connect(identity="kiosk", can=["video.publish"]) as conn:
+            print(conn.media["video"])  # {"resolution": "1080p", "width": 1920, "framerate": 30, ...}
+            screen = await conn.video.publish(FrameSource(1280, 720), framerate=15, priority="resolution")
+            while conn.state != "disconnected":
+                screen.push_frame(VideoFrame(1280, 720, bytes([40, 80, 160, 255]) * (1280 * 720)))
+                await asyncio.sleep(1 / 15)
+
+
+asyncio.run(main())
 ```
 
 Frames go out at the size you push; `framerate` caps the encoder. Video
@@ -159,7 +261,8 @@ With a server that doesn't send settings, `conn.media` is None and publishing
 uses LiveKit's defaults.
 
 Settings also cover HLS (`hls.resolution`, `framerate`, `videoBitrateKbps`,
-`audioBitrateKbps`, `segmentSeconds`) and the room itself:
+`audioBitrateKbps`, `segmentSeconds`, and `keep`, which keeps recordings after
+a day and needs a card on file) and the room itself:
 `room.maxConnections` turns connections away with `room_full`, and
 `room.emptyTimeoutSeconds` is how long an empty room stays open. The
 organisation's `newRooms.hls` is what new rooms record when `room.create`
@@ -172,23 +275,60 @@ connected. Mint viewers' keys without `data.publish`; give it to whoever's turn
 it is and take it from the last driver:
 
 ```python
-room = dh.room(room_id)
+import asyncio
+import json
+import os
 
-async def hand_over(previous: str | None, to: str) -> None:
+from droidhub import DroidHub
+
+
+async def hand_over(room, previous, to):
     if previous:
         await room.participants.update(previous, can=["video.receive"])
     await room.participants.update(to, can=["video.receive", "data.publish"])
     await room.data.send("turn", json.dumps({"driver": to}))
 
-# Stop everything, whoever is driving.
-await room.estop("Operator pressed stop")
+
+async def main():
+    async with DroidHub(os.environ["DROIDHUB_API_KEY"]) as dh:
+        room = dh.room(os.environ["ROOM_ID"])
+        viewers = [p["identity"] for p in await room.participants.list() if "video.receive" in p["can"]]
+        previous = None
+        for identity in viewers:
+            await hand_over(room, previous, identity)
+            await asyncio.sleep(5)
+            previous = identity
+
+        # Stop everything, whoever is driving.
+        await room.estop("Operator pressed stop")
+        input("E-stopped. Press Enter to clear it.")
+        await room.clear_estop()
+
+
+asyncio.run(main())
 ```
 
 Each connection hears about it:
 
 ```python
-conn.on("capabilities", lambda can: set_controls_enabled("data.publish" in can))
-conn.on("estop", lambda estop: show_banner(f"Stopped: {estop['reason']}" if estop else None))
+import asyncio
+import os
+
+from droidhub import DroidHub
+
+
+async def main():
+    dh = DroidHub(os.environ["VIEWER_KEY"])
+    async with await dh.room(os.environ["ROOM_ID"]).connect() as conn:
+        conn.on("capabilities", lambda can: print("My turn" if "data.publish" in can else "Watching"))
+        conn.on("estop", lambda estop: print(f"Stopped: {estop['reason']}" if estop else "Running"))
+
+        left = asyncio.Event()
+        conn.on("disconnected", lambda reason: left.set())
+        await left.wait()
+
+
+asyncio.run(main())
 ```
 
 ## Stop when commands stop
@@ -199,14 +339,34 @@ default), when the connection sending the input leaves, when the room is
 e-stopped, and when the device's own link drops.
 
 ```python
-failsafe = conn.failsafe(topics=["drive"], timeout_ms=500)
-failsafe.on("stop", lambda reason: motors.stop())  # "timeout", "sender_left", "estop", "reconnecting", "disconnected"
-failsafe.on("resume", lambda: print("Driving again"))
+import asyncio
+import os
 
-@conn.data.on("drive")
-def drive(message):
-    if failsafe.state == "active":
-        motors.set(message.json())
+from droidhub import DroidHub
+
+
+async def main():
+    dh = DroidHub(os.environ["HOST_KEY"])
+    async with await dh.room(os.environ["ROOM_ID"]).connect() as conn:
+        failsafe = conn.failsafe(topics=["drive"], timeout_ms=500)
+
+        @failsafe.on("stop")
+        def stop(reason):  # "timeout", "sender_left", "estop", "reconnecting", "disconnected"
+            print("Stop the motors:", reason)
+
+        failsafe.on("resume", lambda: print("Driving again"))
+
+        @conn.data.on("drive")
+        def drive(message):
+            if failsafe.state == "active":
+                print("Set the motors to", message.json())
+
+        left = asyncio.Event()
+        conn.on("disconnected", lambda reason: left.set())
+        await left.wait()
+
+
+asyncio.run(main())
 ```
 
 - The timer starts with the first input. Drivers keep a device moving by
@@ -226,45 +386,112 @@ def drive(message):
 room's data channel. Both sides need `data.publish`.
 
 ```python
-# On the robot, the kiosk, the desktop host…
-@conn.rpc.handle("battery")
-async def battery(payload, ctx):
-    return {"percent": await read_battery()}
+import asyncio
+import os
 
-# Anywhere else in the room
-answer = await conn.rpc.call("robot-1", "battery")
+from droidhub import DroidHub
+
+
+async def main():
+    async with DroidHub(os.environ["DROIDHUB_API_KEY"]) as dh:
+        room = dh.room(os.environ["ROOM_ID"])
+        # The robot, the kiosk, the desktop host…
+        async with await room.connect(identity="robot-1", can=["data.publish"]) as robot:
+
+            @robot.rpc.handle("battery")
+            async def battery(payload, ctx):
+                return {"percent": 80}
+
+            # …and anywhere else in the room
+            async with await room.connect(identity="operator", can=["data.publish"]) as operator:
+                await asyncio.sleep(3)  # until the room has announced the operator
+                answer = await operator.rpc.call("robot-1", "battery")
+                print(answer["percent"])
+
+
+asyncio.run(main())
 ```
 
 A handler's raised `DroidHubError` reaches the caller with the same `code`
 (any other exception arrives as `rpc_error`). A call nobody answers fails with
-`rpc_timeout` (10 s by default; pass `timeout_ms=`). Calls between Python and
-JavaScript connections work both ways: it's the same wire format.
+`rpc_timeout` (10 s by default; pass `timeout_ms=`). That includes a call made
+in the first seconds after joining: until the room has announced the caller,
+the other side can't tell who's calling and doesn't answer. Wait about 3
+seconds first, or catch `rpc_timeout` and call again.
+
+Payloads and answers are JSON, up to 15 KiB each with their envelope; a larger
+one fails with `payload_too_large`. Calls between Python and JavaScript
+connections work both ways: it's the same wire format.
 
 ## Events and webhooks
 
 Everything that happens in your rooms is kept for 30 days, newest first:
 
 ```python
-page = await dh.events.list(room_id=room_id, limit=20)
+import asyncio
+import os
 
-async for event in dh.events.iterate(type="stream.live"):
-    print(event["createdAt"], event["data"]["name"])
+from droidhub import DroidHub
+
+
+async def main():
+    async with DroidHub(os.environ["DROIDHUB_API_KEY"]) as dh:
+        page = await dh.events.list(room_id=os.environ["ROOM_ID"], limit=20)
+        print(len(page["events"]), "recent events in the room")
+
+        async for event in dh.events.iterate(type="stream.live"):
+            print(event["createdAt"], event["data"]["name"])
+
+
+asyncio.run(main())
 ```
 
-Webhooks deliver the same events as they happen. Register an endpoint and
-check each delivery:
+Webhooks deliver the same events as they happen. Register an endpoint:
 
 ```python
-endpoint = await dh.org.webhooks.create(
-    "https://example.com/droidhub",
-    events=["stream.live", "stream.ended", "participant.joined", "participant.left"],
-)
-# Store endpoint["secret"]: it's returned once.
+import asyncio
+import os
 
-# In your web framework, with the raw body (Flask: request.get_data(), FastAPI: await request.body()):
-event = DroidHub.verify_webhook(raw_body, headers.get("X-DroidHub-Signature"), secret)
-if event["type"] == "participant.joined":
-    print(event["data"]["identity"], event["data"]["kind"])
+from droidhub import DroidHub
+
+
+async def main():
+    async with DroidHub(os.environ["DROIDHUB_API_KEY"]) as dh:
+        endpoint = await dh.org.webhooks.create(
+            "https://example.com/droidhub",
+            events=["stream.live", "stream.ended", "participant.joined", "participant.left"],
+        )
+        print("Store this, it's returned once:", endpoint["secret"])
+
+
+asyncio.run(main())
+```
+
+Then check each delivery, here with Flask (`pip install flask`). In FastAPI the
+raw body is `await request.body()`.
+
+```python
+import os
+
+from droidhub import DroidHub, DroidHubError
+from flask import Flask, request
+
+app = Flask(__name__)
+
+
+@app.post("/droidhub")
+def droidhub_webhook():
+    try:
+        event = DroidHub.verify_webhook(
+            request.get_data(),
+            request.headers.get("X-DroidHub-Signature"),
+            os.environ["DROIDHUB_WEBHOOK_SECRET"],
+        )
+    except DroidHubError:
+        return "", 400
+    if event["type"] == "participant.joined":
+        print(event["data"]["identity"], event["data"]["kind"])
+    return "", 204
 ```
 
 `verify_webhook` is a plain (not async) static method. Pass the raw body (str
@@ -278,21 +505,33 @@ A delivery that fails to connect, times out, or gets a 429 or 5xx is tried
 three times in all. Every attempt is logged for 30 days:
 
 ```python
-page = await dh.org.webhooks.deliveries(endpoint["id"])
-failed = next((d for d in page["deliveries"] if not d["ok"]), None)
-if failed:
-    await dh.org.webhooks.redeliver(endpoint["id"], failed["id"])
+import asyncio
+import os
+
+from droidhub import DroidHub
+
+
+async def main():
+    async with DroidHub(os.environ["DROIDHUB_API_KEY"]) as dh:
+        for endpoint in await dh.org.webhooks.list():
+            page = await dh.org.webhooks.deliveries(endpoint["id"])
+            failed = next((d for d in page["deliveries"] if not d["ok"]), None)
+            if failed:
+                await dh.org.webhooks.redeliver(endpoint["id"], failed["id"])
+
+
+asyncio.run(main())
 ```
 
 ## Examples
 
-[`examples/`](examples) has small apps that run as they are:
+[`examples/`](https://github.com/droidhub-oss/sdk-python/tree/main/examples) has small apps that run as they are:
 
-- [device.py](examples/device.py): a device publishes a generated test
+- [device.py](https://github.com/droidhub-oss/sdk-python/blob/main/examples/device.py): a device publishes a generated test
   pattern and moves a square in it when commands arrive, with a failsafe.
-- [mint_keys.py](examples/mint_keys.py): a server makes a room and mints a
+- [mint_keys.py](https://github.com/droidhub-oss/sdk-python/blob/main/examples/mint_keys.py): a server makes a room and mints a
   stream key for a device and one for a viewer.
-- [webhooks.py](examples/webhooks.py): verifying signed webhooks with the
+- [webhooks.py](https://github.com/droidhub-oss/sdk-python/blob/main/examples/webhooks.py): verifying signed webhooks with the
   standard library's HTTP server.
 
 ## Reference
@@ -304,8 +543,8 @@ request the API rate-limited (after its `Retry-After`), and reads that hit a
 network error or a 502, 503 or 504, up to `max_retries` times (0 turns it off).
 A request with no answer after `timeout` seconds (default 60; 0 or `None` for
 no limit) fails with `network_error`, and only reads are retried.
-Each key gets 600 requests a minute, except server keys, which have no limit.
-Stream keys always have it. Pass your own `httpx.AsyncClient` as `http_client`
+Each key gets 600 requests a minute, except API keys made with **No rate limit**
+(`server=True`). Stream keys always have it. Pass your own `httpx.AsyncClient` as `http_client`
 for proxies or custom transports; the SDK never closes one you pass, and
 `timeout` applies to it too. Every request sends `DroidHub-SDK: python/<version>`.
 Use `async with DroidHub(...) as dh:` or `await dh.aclose()` to release the
@@ -324,7 +563,8 @@ do: `{"kind": "api", "scopes", ...}` or `{"kind": "stream", "roomId",
 | `dh.room(id).get()` | `rooms:read`, or a stream key for that room | `Room` |
 | `dh.room(id).update(name=, hls=)` | `rooms:write` | `Room` |
 | `dh.room(id).delete()` | `rooms:write` | |
-| `dh.room(id).settings.get()` / `.update(patch)` | `rooms:read` / `rooms:write` | `{"settings", "overrides"}` |
+| `dh.room(id).settings.get()` | `rooms:read`, or a stream key for that room | `{"settings", "overrides"}` |
+| `dh.room(id).settings.update(patch)` | `rooms:write` | `{"settings", "overrides"}` |
 | `dh.room(id).keys.create(can=, identity=, label=, expires_in=)` | `keys:write` | `{"key", "streamKey"}` |
 | `dh.room(id).keys.list()` | `keys:read` | `list[StreamKey]` |
 | `dh.room(id).connect(identity=, can=, video=, name=)` | `rooms:connect`, or a stream key for that room | `LiveKitConnection` |
@@ -359,8 +599,8 @@ turn on or off at once. `video.publish` stays as the connection was granted
 (`publish_fixed`), and only connections made through API v2 can change
 (`not_updatable`). `remove` disconnects someone; revoke their key to keep them
 out. `data.send` sends from your server without joining: receivers get
-`from_` None, it's refused while the room is e-stopped (`estopped`), and
-`sent` is False when the room isn't open.
+`from_` None, it carries up to 15 KiB (`payload_too_large`), it's refused while
+the room is e-stopped (`estopped`), and `sent` is False when the room isn't open.
 
 ### Your organisation
 
@@ -395,17 +635,17 @@ room.connect(...) as conn:` to disconnect on the way out.
 | Member | |
 |---|---|
 | `video.publish(FrameSource(width, height), **options)` | Then `push_frame(VideoFrame(width, height, rgba_bytes))`. Needs `video.publish`. The video goes out under the name given at `connect` (`video`, default `"main"`). |
-| `audio.publish(AudioFormat(sample_rate, channels), **options)` | Then `await push_frame(AudioFrame(sample_rate, channels, samples))` with 16-bit PCM, interleaved. Needs `audio.publish`. Returns `mute()`, `unmute()`, `muted`, `stop()`. |
+| `audio.publish(AudioFormat(sample_rate, channels), **options)` | Then `await push_frame(AudioFrame(sample_rate, channels, samples))` with 16-bit PCM, interleaved. Needs `audio.publish`. Returns `mute()`, `unmute()`, `muted`, `stop()`. Both kinds' `stop()` does nothing once stopped or disconnected. |
 | `media` | The room's settings for publishing, or None from a server that doesn't send them. |
-| `video.on("stream" \| "ended", handler)`, `video.streams()` | Other connections' video: `async for frame in video.frames()` gives RGBA frames. Needs `video.receive`. |
+| `video.on("stream" \| "ended", handler)`, `video.streams()` | Other connections' video: `async for frame in video.frames()` gives RGBA frames. It goes quiet when the camera stops, without ending: `"ended"` says so. Needs `video.receive`. |
 | `audio.on("stream" \| "ended", handler)`, `audio.streams()` | Other connections' sound: `async for frame in sound.frames(sample_rate=, channels=)`. Needs `audio.receive`. |
-| `data.send(topic, payload, reliable=, to=)` | `payload` is str or bytes. Reliable messages arrive in order; lossy ones are faster and may drop. Needs `data.publish`; fails with `estopped` while the room is e-stopped. |
+| `data.send(topic, payload, reliable=, to=)` | `payload` is str or bytes, up to 15 KiB; a topic is 1 to 128 characters. Reliable messages arrive in order; lossy ones are faster and may drop. Needs `data.publish`; fails with `estopped` while the room is e-stopped. |
 | `data.on(topic \| "*", handler)` | `message.topic`, `.from_`, `.bytes`, `.text()`, `.json()`. |
 | `rpc.handle(method, handler)`, `rpc.call(identity, method, payload=None, timeout_ms=)` | Request and response with another connection. |
 | `participants()`, `on("participant.joined" \| "participant.left" \| "participant.updated", handler)` | Who else is in the room, and what they may do. |
 | `can`, `on("capabilities", handler)` | What this connection may do now; follows `participants.update`. |
 | `estop`, `on("estop", handler)` | The room's e-stop while latched, None once cleared. |
-| `state`, `on("reconnecting" \| "reconnected" \| "disconnected", handler)` | `"connected"`, `"reconnecting"` or `"disconnected"`. |
+| `state`, `on("reconnecting" \| "reconnected" \| "disconnected", handler)` | `"connected"`, `"reconnecting"` or `"disconnected"`. The `"disconnected"` handler gets a reason, as text for your logs: don't compare it with fixed values. |
 | `failsafe(topics=, timeout_ms=)` | For devices: `state` (`"idle"`, `"active"` or `"stopped"`), `reason`, `on("stop", handler)`, `on("resume", handler)`, `close()`. |
 | `disconnect()` | |
 
@@ -420,12 +660,19 @@ the sender can be unknown that early. Messages your server sends with
 `dh.room(id).data.send` always arrive with `from_` None. Topics starting with
 `dh.` are the SDK's own.
 
+While the connection is `"reconnecting"`, a send waits for the link to come
+back, and fails with `send_failed` if it doesn't. A loop that can't wait checks
+`conn.state` first.
+
 ### Errors
 
 Every failure is a `DroidHubError` with `status` (HTTP status, or 0 when there
 was no answer), `code`, `message`, `request_id` (the API's `req_…` id: find
 the request in the console's Logs, and quote it when you report a problem)
-and, when the API asks you to wait, `retry_after` seconds.
+and, when the API asks you to wait, `retry_after` seconds. When LiveKit is what
+failed, its own exception is the error's `__cause__`.
+
+The API may add codes: handle the ones you need and treat the rest as a failure.
 
 | Code | Status | |
 |---|---|---|
@@ -434,23 +681,46 @@ and, when the API asks you to wait, `retry_after` seconds.
 | `insufficient_capability` | 403 | The connection or stream key may not do this |
 | `wrong_room` | 403 | A stream key for another room |
 | `identity_fixed`, `identity_not_allowed` | 403 | A stream key's identity is set by the key |
-| `invalid_request` | 400 | The message says which field |
-| `not_found`, `not_connected` | 404 | |
+| `owner_protected` | 403 | Owners are managed in the dashboard |
+| `key_expiring` | 403 | The API key expires within a day, so it can't create API keys |
+| `invalid_request` | 400 | The message says which field. Status 0 when the SDK refused it |
+| `not_found` | 404 | |
+| `not_connected` | 404 | Nobody with that identity is connected. Status 0: this connection has ended |
+| `payload_too_large` | 413 | A data message over 15 KiB |
 | `rate_limited` | 429 | Retried for you; `retry_after` says how long |
+| `estopped` | 409 | The room is e-stopped |
 | `room_full` | 409 | The room has all the connections `room.maxConnections` allows |
 | `too_many_rooms`, `too_many_connections` | 409 | The organisation's limits on `connect()` |
 | `too_many_video_streams` | 409 | A room takes up to 8 video streams |
 | `too_many_hls_streams` | 409 | The organisation's HLS limit |
 | `hls_capacity` | 503 | HLS is full for everyone; try again after `retry_after` |
-| `estopped` | 409 | The room is e-stopped |
-| `invalid_key` | 0 | The key, before any request |
+| `usage_limit_reached`, `spend_cap_reached` | 402 | The organisation used this month's included minutes, or reached its spend cap |
+| `card_required` | 402 | Keeping recordings (`hls.keep`) needs a card on file |
+| `recording_in_progress` | 409 | The recording is still being written |
+| `settings_unavailable`, `safety_unavailable` | 503 | Settings, or the e-stop, can't be read or changed right now |
+| `publish_fixed` | 409 | `video.publish` can't change on a live connection |
+| `not_updatable` | 409 | Only connections made through API v2 can be changed |
+| `slug_taken` | 409 | Another organisation has that slug |
+| `already_member`, `already_invited` | 409 | That person is in the organisation, or has an invitation waiting |
+| `too_many_invitations`, `member_limit_reached` | 409 | The organisation's limits on waiting invitations, and on members |
+| `no_owner` | 409 | The organisation has no owner or admin to act for |
+| `already_rolled` | 409 | That key was rolled already; roll its replacement |
+| `internal_error` | 500 | The API failed; quote `request_id` when you report it |
+| `http_error` | the status | An answer that wasn't a DroidHub error, such as a proxy's |
+| `invalid_signature` | 401 | A webhook that doesn't match its secret |
+| `invalid_key` | 0 | The key isn't a DroidHub key |
+| `network_error` | 0 | The request never got an answer |
 | `missing_dependency` | 0 | Joining a room without the extra: `pip install "droidhub[rtc]"` |
-| `connect_failed`, `network_error` | 0 | |
+| `unsupported`, `unsupported_transport` | 0 | Not in Python, or the server wants a newer SDK |
+| `connect_failed` | 0 | The room couldn't be joined |
+| `publish_failed`, `send_failed` | 0 | The media connection refused it, as it does in the moments before `"disconnected"` fires |
 | `rpc_timeout`, `rpc_unknown_method` | 0 | An RPC call nobody answered, or nobody handles |
+| `rpc_error` | 0 | The other side's handler failed without a code |
 
 ### Logging
 
-The SDK logs to the `droidhub` logger (a handler that fails, never more).
+The SDK logs to the `droidhub` logger: a handler of yours that fails, or a room
+it couldn't leave cleanly.
 LiveKit logs to `livekit`; the SDK drops libwebrtc's own notes below errors (a
 few hundred lines per join). Set `DROIDHUB_RTC_LOG_LEVEL=debug` to see
 everything.
