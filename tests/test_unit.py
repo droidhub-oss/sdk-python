@@ -1118,8 +1118,24 @@ async def test_failsafe_rpc_not_input() -> None:
     failsafe, _ = watch(c, timeout_ms=0)
     c.receive(data_message("dh.rpc", "pilot", b'{"rpc":1,"kind":"res","id":"x","ok":true}'))
     assert failsafe.state == "idle", "RPC isn't input, even with every topic watched"
+    feed(c, "dh.hb")
+    feed(c, "dh.anything")
+    assert failsafe.state == "idle", "no reserved dh.* topic is input (a v1 heartbeat mustn't count as a command)"
     feed(c, "anything")
     assert failsafe.state == "active"
+
+
+async def test_reserved_topics() -> None:
+    c = core()
+    every: List[str] = []
+    exact: List[str] = []
+    c.messages.on("*", lambda m: every.append(m.topic))
+    c.messages.on("dh.hb", lambda m: exact.append(m.topic))
+    feed(c, "dh.hb")
+    feed(c, "drive")
+    assert every == ["drive"] and exact == ["dh.hb"], "* handlers don't see dh.*; a handler for that exact topic does"
+    refused = await rejects(c.send("dh.mine", "x"))
+    assert isinstance(refused, DroidHubError) and refused.code == "invalid_request", "apps can't send on dh.*"
 
 
 async def test_failsafe_sender_left() -> None:

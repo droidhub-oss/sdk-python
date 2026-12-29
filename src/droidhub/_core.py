@@ -93,6 +93,17 @@ def require_capability(can: Sequence[str], needed: str) -> None:
 # ---------------------------------------------------------------------- RPC
 
 RPC_TOPIC = "dh.rpc"
+
+# Topics starting with dh. are the platform's own (RPC, v1 heartbeats). "*" handlers and
+# failsafes never see them, and apps can't send on them: a dh.* message must never count
+# as a command.
+RESERVED_TOPIC_PREFIX = "dh."
+
+
+def is_reserved_topic(topic: str) -> bool:
+    return topic.startswith(RESERVED_TOPIC_PREFIX)
+
+
 """Reserved topic RPC travels on; "*" listeners don't see it."""
 DEFAULT_RPC_TIMEOUT_MS = 10_000.0
 
@@ -285,7 +296,7 @@ class ConnectionCore:
         self._send_data = send_data
         self.rpc = Rpc(
             self.identity,
-            lambda to, envelope: self.send(
+            lambda to, envelope: self._send_allowed(
                 RPC_TOPIC, json.dumps(envelope, separators=(",", ":")), to=[to], reliable=True
             ),
         )
@@ -301,6 +312,19 @@ class ConnectionCore:
         reliable: Optional[bool] = None,
     ) -> None:
         """Send on a topic, if this connection may right now."""
+        if is_reserved_topic(topic):
+            raise DroidHubError("invalid_request", f"Topics starting with {RESERVED_TOPIC_PREFIX} are reserved.")
+        await self._send_allowed(topic, payload, to=to, reliable=reliable)
+
+    async def _send_allowed(
+        self,
+        topic: str,
+        payload: Union[bytes, bytearray, memoryview, str],
+        *,
+        to: Optional[Sequence[str]] = None,
+        reliable: Optional[bool] = None,
+    ) -> None:
+        """The checks every send makes, reserved topics included (RPC's own)."""
         if self.state == "disconnected":
             raise DroidHubError("not_connected", "This connection has ended.")
         require_capability(self.can, "data.publish")
@@ -313,6 +337,10 @@ class ConnectionCore:
     def receive(self, message: DataMessage) -> None:
         if message.topic == RPC_TOPIC:
             self.rpc.receive(message)
+            return
+        # Only a handler for that exact topic sees a reserved one: never "*", never a failsafe.
+        if is_reserved_topic(message.topic):
+            self.messages.emit(message.topic, message)
             return
         for watch in list(self._input_watchers.values()):
             watch(message)
