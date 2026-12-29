@@ -8,7 +8,7 @@ pointer data, a robot sends its cameras and takes drive commands, a sensor rig
 sends telemetry.
 
 This is the Python twin of [`@droidhub/sdk`](https://github.com/droidhub-oss/sdk-js)
-0.8.0: the same API, call for call, in Python's naming. It's `asyncio`
+0.9.0: the same API, call for call, in Python's naming. It's `asyncio`
 throughout and runs on Python 3.9 and later. The transport underneath is WebRTC
 (LiveKit) today; nothing about it leaks into your code.
 
