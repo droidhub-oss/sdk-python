@@ -15,6 +15,18 @@ from ._errors import DroidHubError
 # The longest Retry-After the SDK waits out by itself; longer ones are raised.
 MAX_RETRY_WAIT_S = 30.0
 
+# ERR-6: a request that gets no answer for a minute fails.
+DEFAULT_TIMEOUT_S = 60.0
+
+
+def check_timeout(timeout: Optional[float]) -> Optional[float]:
+    """The per-request time limit in seconds, or None for none (``timeout`` None or 0)."""
+    if timeout is None:
+        return None
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout >= 0:
+        raise DroidHubError("invalid_request", "timeout must be a number of seconds, 0 or more (0 or None: no limit).")
+    return float(timeout) if timeout > 0 else None
+
 
 class Http:
     """One client's way to the v2 API: its key, base URL, HTTP client and retry budget."""
@@ -25,12 +37,16 @@ class Http:
         base_url: str,
         max_retries: int,
         http_client: Optional[httpx.AsyncClient] = None,
-        timeout: Optional[float] = 60.0,
+        timeout: Optional[float] = DEFAULT_TIMEOUT_S,
     ) -> None:
+        from . import __version__  # here, not at the top: the package imports this module first
+
         self.key = key
         self.base_url = base_url
         self.max_retries = max_retries
-        self.timeout = timeout
+        self.timeout = check_timeout(timeout)
+        # VER-2: the API sees which SDK and version called.
+        self.sdk = f"python/{__version__}"
         self._given = http_client
         self._owned: Optional[httpx.AsyncClient] = None
         self._owned_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -74,15 +90,22 @@ class Http:
                 attempt += 1
 
     async def _attempt(self, method: str, path: str, body: Any) -> Any:
-        headers = {"Authorization": f"Bearer {self.key}"}
+        headers = {"Authorization": f"Bearer {self.key}", "DroidHub-SDK": self.sdk}
         content: Optional[bytes] = None
         if body is not None:
             headers["Content-Type"] = "application/json"
             content = json.dumps(body, separators=(",", ":")).encode()
+        # One limit for the whole attempt, answer included: httpx's own timeouts
+        # count each phase separately, and a client passed in may have none.
+        # A request that took too long may have landed or not, so it fails like
+        # no answer at all (network_error), and only reads repeat it.
         try:
-            res = await self._client().request(
-                method, f"{self.base_url}/api/v2{path}", headers=headers, content=content
+            res = await asyncio.wait_for(
+                self._client().request(method, f"{self.base_url}/api/v2{path}", headers=headers, content=content),
+                self.timeout,
             )
+        except asyncio.TimeoutError as err:
+            raise DroidHubError("network_error", f"{method} {path} got no answer within {self.timeout:g} s.") from err
         except httpx.HTTPError as err:
             raise DroidHubError("network_error", f"{method} {path} failed: {err!r}") from err
 

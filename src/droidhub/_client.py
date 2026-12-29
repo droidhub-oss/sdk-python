@@ -635,8 +635,12 @@ class DroidHub:
     ``base_url`` defaults to https://platform.droidhub.cloud. ``max_retries``
     (default 2, 0 turns retries off) covers any request the API rate-limited
     (after its Retry-After), and reads that hit a network error or a 502, 503
-    or 504. Pass your own ``http_client`` (an ``httpx.AsyncClient``) for
-    proxies, timeouts or transports; the SDK never closes one you pass.
+    or 504. A request with no answer after ``timeout`` seconds (default 60;
+    0 or None for no limit) fails with network_error, and only reads are
+    retried; the limit holds for a client you pass too. Pass your own
+    ``http_client`` (an ``httpx.AsyncClient``) for proxies or transports; the
+    SDK never closes one you pass. Every request sends
+    ``DroidHub-SDK: python/<version>``.
 
     Use it as ``async with DroidHub(key=...) as dh:``, or call ``await
     dh.aclose()`` when done, to release its HTTP connections.

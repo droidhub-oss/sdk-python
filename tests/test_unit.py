@@ -16,8 +16,9 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 
+import droidhub
 from droidhub import DroidHub, DroidHubError, Participant
-from droidhub._core import ConnectionCore, data_message
+from droidhub._core import ConnectionCore, data_message, estop_from
 from droidhub._livekit import audio_publish_options, connect_livekit, video_publish_options
 from droidhub._media import AudioPlan, VideoPlan
 
@@ -31,6 +32,7 @@ class Recorded:
         self.path = self.url.path
         self.params = {k: v[0] for k, v in parse_qs(self.url.query).items()}
         self.auth = request.headers.get("authorization")
+        self.sdk = request.headers.get("droidhub-sdk")
         self.body = json.loads(request.content) if request.content else None
 
 
@@ -467,6 +469,69 @@ async def test_retries() -> None:
     )
     err = await rejects(dh.room("r").delete())
     assert isinstance(err, DroidHubError) and err.request_id == "req_9", "request_id falls back to X-Request-Id"
+
+
+async def test_sdk_header() -> None:
+    dh, requests = stubbed(lambda r: httpx.Response(200 if r.method == "GET" else 201, json={"rooms": [], "room": {}}))
+    await dh.room.list()
+    await dh.room.create(name="Lab")
+    assert [r.sdk for r in requests] == [f"python/{droidhub.__version__}"] * 2, (
+        "VER-2: every request names the SDK in DroidHub-SDK"
+    )
+
+
+async def test_timeouts() -> None:
+    attempts: List[str] = []
+
+    async def hang(request: httpx.Request) -> httpx.Response:
+        attempts.append(request.method)
+        await asyncio.sleep(10)
+        return httpx.Response(200, json={})
+
+    def client(**options: Any) -> DroidHub:
+        transport = httpx.MockTransport(hang)
+        return DroidHub(
+            "dh_api_x", base_url="https://dh.test", http_client=httpx.AsyncClient(transport=transport), **options
+        )
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    err = await rejects(client(timeout=0.05, max_retries=0).room.list())
+    assert isinstance(err, DroidHubError) and err.code == "network_error" and err.status == 0, (
+        "ERR-6: a request with no answer within timeout fails with network_error, status 0"
+    )
+    assert loop.time() - started < 1, "ERR-6: and doesn't wait for the answer"
+    assert attempts == ["GET"], "the limit holds for a client passed in"
+
+    attempts.clear()
+    await rejects(client(timeout=0.02).room.list())
+    assert attempts == ["GET"] * 3, "ERR-6: a read that timed out is retried"
+    attempts.clear()
+    err = await rejects(client(timeout=0.02).room.create(name="Lab"))
+    assert isinstance(err, DroidHubError) and err.code == "network_error" and attempts == ["POST"], (
+        "ERR-6: a write that timed out isn't"
+    )
+
+    async def late(_request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.05)
+        return httpx.Response(200, json={"rooms": []})
+
+    for none in (0, None):
+        dh = DroidHub(
+            "dh_api_x",
+            base_url="https://dh.test",
+            timeout=none,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(late)),
+        )
+        assert dh._http.timeout is None and await dh.room.list() == [], f"ERR-6: timeout={none} sets no limit"
+    assert DroidHub("dh_api_x")._http.timeout == 60.0, "ERR-6: the default is 60 s"
+    for bad in (-1, "60", True, float("nan")):
+        err = None
+        try:
+            DroidHub("dh_api_x", timeout=bad)  # type: ignore[arg-type]
+        except DroidHubError as e:
+            err = e
+        assert err is not None and err.code == "invalid_request", f"timeout={bad!r} is refused"
 
 
 async def test_owned_client_lifecycle() -> None:
@@ -1184,6 +1249,35 @@ async def test_failsafe_server_input() -> None:
     feed(c, "drive", None)
     c.events.emit("participant.left", Participant(identity="pilot"))
     assert failsafe.state == "active" and seen == [], "input from a server has no sender to leave"
+
+
+def test_estop_from_room_state() -> None:
+    def meta(state: Any) -> str:
+        return json.dumps({"droidhub": state})
+
+    at = "2026-12-29T10:00:00Z"
+    assert estop_from(None) is None and estop_from("not json") is None and estop_from('{"other":1}') is None
+    assert estop_from(meta({"v": 1, "controller": None, "estop": None})) is None, "v1, clear"
+    assert estop_from(meta({"v": 1, "estop": {"at": at, "reason": "test"}})) == {"at": at, "reason": "test"}
+    assert estop_from(meta({"estop": {"at": at, "reason": None}})) == {"at": at, "reason": None}, (
+        "ESTOP-4: no v (an older server) reads as usual"
+    )
+    assert estop_from(meta({"estop": None})) is None
+    for v in (2, "1", None, 1.0, 1.5, True):
+        got = estop_from(meta({"v": v, "estop": None}))
+        assert got is not None and "update" in (got["reason"] or ""), f"ESTOP-4: v={v!r} fails safe, as e-stopped"
+
+
+async def test_unknown_room_state_estops() -> None:
+    c = core()
+    seen: List[Any] = []
+    c.events.on("estop", seen.append)
+    c.room_metadata(json.dumps({"droidhub": {"v": 2, "estop": None}}))
+    err = await rejects(c.send("drive", "{}"))
+    assert c.estop is not None and len(seen) == 1, "ESTOP-4: a room state this SDK can't read e-stops the connection"
+    assert isinstance(err, DroidHubError) and err.code == "estopped"
+    c.room_metadata(json.dumps({"droidhub": {"v": 1, "estop": None}}))
+    assert c.estop is None and seen[-1] is None, "and a readable one clears it"
 
 
 async def test_failsafe_estop() -> None:

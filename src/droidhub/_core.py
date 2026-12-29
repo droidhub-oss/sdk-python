@@ -75,10 +75,29 @@ def participant_from(identity: str, name: Optional[str], metadata: Optional[str]
     )
 
 
+ROOM_STATE_VERSION = 1
+"""The version of the room's state (``droidhub.v`` in its metadata) this SDK reads."""
+
+
 def estop_from(room_metadata: Optional[str]) -> Optional[Dict[str, Any]]:
-    """The e-stop the platform keeps in the room's metadata."""
+    """
+    The e-stop the platform keeps in the room's metadata. A room state whose
+    version this SDK doesn't know can't say whether the room is e-stopped, so
+    it counts as e-stopped (fail safe). No version at all (an older server)
+    reads as usual.
+    """
     state = (_parse_json(room_metadata) or {}).get("droidhub")
-    estop = state.get("estop") if isinstance(state, dict) else None
+    if not isinstance(state, dict):
+        return None
+    if "v" in state:
+        v = state["v"]
+        # bool is an int in Python, and true isn't version 1.
+        if type(v) is not int or v != ROOM_STATE_VERSION:
+            return {
+                "at": "",
+                "reason": f"This SDK can't read the room's safety state (version {json.dumps(v)}): update it.",
+            }
+    estop = state.get("estop")
     if not isinstance(estop, dict) or not isinstance(estop.get("at"), str):
         return None
     reason = estop.get("reason")
