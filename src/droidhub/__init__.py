@@ -31,7 +31,7 @@ from ._connection import (
 from ._errors import DroidHubError
 from ._livekit import LiveKitConnection
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 __all__ = [
     "NOT_GIVEN",
