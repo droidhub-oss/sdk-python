@@ -18,10 +18,12 @@ __all__ = ["DroidHubError"]
 #   key_expiring             403: the API key expires within a day
 #   invalid_request          400
 #   not_found                404
-#   not_connected            404: nobody with that identity is connected (status 0: this connection has ended)
+#   not_connected            404: nobody with that identity is connected (status 0: this connection has ended,
+#                            or its link is down)
 #   payload_too_large        413: a data message over 15 KiB (from the SDK too, before sending)
 #   rate_limited             429, with retry_after
-#   estopped                 409: the room is e-stopped
+#   room_paused              409: the room is paused
+#   sdk_outdated             426: this version of the SDK can't send data any more
 #   room_full                409: the room has all the connections its settings allow
 #   too_many_rooms           409: the organisation's rooms-live limit
 #   too_many_connections     409: the organisation's connections limit
@@ -30,6 +32,7 @@ __all__ = ["DroidHubError"]
 #   hls_capacity             503, with retry_after: HLS is full for everyone
 #   settings_unavailable     503: settings can't be changed right now
 #   publish_fixed            409: video.publish can't change on a live connection
+#   media_fixed              409: the connection joined for data alone, so it can't be given video or audio
 #   not_updatable            409: only API v2 connections can be changed
 #   slug_taken               409
 #   already_member           409
@@ -42,19 +45,20 @@ __all__ = ["DroidHubError"]
 #   spend_cap_reached        402: the organisation reached its spend cap this month
 #   card_required            402: keeping recordings needs a card on file
 #   recording_in_progress    409: the recording is still being written
-#   safety_unavailable       503: the e-stop can't be read or changed right now
+#   pause_unconfirmed        503: the room is marked as paused (or resumed), but not every connection knows yet:
+#                            try again
+#   unavailable              503: the room's connections can't be reached right now
 #   internal_error           500: the API failed; quote request_id when you report it
 #
 # The SDK (status 0 unless noted):
 #   invalid_key              the key isn't a DroidHub key
 #   network_error            the request never got an answer
 #   http_error               an answer that wasn't a DroidHub error
-#   missing_dependency       joining a room without the rtc extra (pip install "droidhub[rtc]")
+#   missing_dependency       video or audio without the rtc extra (pip install "droidhub[rtc]")
 #   unsupported              not in this runtime (browser-only features)
 #   unsupported_transport    the server wants a newer SDK
 #   connect_failed           the room couldn't be joined
 #   publish_failed           the media connection refused to publish, or to stop publishing
-#   send_failed              the media connection refused a message
 #   invalid_signature        401: a webhook that doesn't match its secret
 #   rpc_timeout              the other side didn't answer
 #   rpc_unknown_method       the other side doesn't handle the method

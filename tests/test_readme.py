@@ -47,5 +47,5 @@ def test_error_codes_are_documented() -> None:
     documented: Set[str] = set()
     for row in re.findall(r"^\| (`.*?) \|", table, re.M):
         documented.update(re.findall(r"`([a-z_]+)`", row))
-    assert {"member_limit_reached", "publish_failed", "send_failed", "payload_too_large"} <= listed
+    assert {"member_limit_reached", "publish_failed", "room_paused", "payload_too_large"} <= listed
     assert documented == listed

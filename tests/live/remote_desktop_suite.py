@@ -96,7 +96,9 @@ async def main() -> None:
         grant = await dh.room(room["id"]).grant(identity="inspector", can=["data.publish"])
         check(
             "dh.room(id).grant returns a grant without joining",
-            grant["transport"]["kind"] == "livekit" and grant["can"] == ["data.publish"],
+            (grant["data"] or {}).get("kind") == "websocket"
+            and grant["transport"] is None
+            and grant["can"] == ["data.publish"],
         )
         plain = await dh.room(room["id"]).grant(identity="logger")
         check(
@@ -181,14 +183,13 @@ async def main() -> None:
             host_info,
         )
 
-        # Sent before the room has announced the viewer: delivered, maybe without a sender.
+        # Sent right after joining.
         await viewer.data.send(
             "pointer", json.dumps({"x": 0.1, "y": 0.1, "buttons": 0}, separators=(",", ":")), reliable=True
         )
         await wait_for("the early pointer message", lambda: '{"x":0.1,"y":0.1,"buttons":0}' in host.out, 5000)
-        check("a newcomer's first message arrives even before it's announced", True)
-        # Once the host knows the viewer, every message names its sender.
-        await wait_for("the host to see the viewer", lambda: f"JOINED {viewer_id}" in host.out, 10000)
+        check("a newcomer's first message names its sender", f'POINTER {viewer_id} {{"x":0.1' in host.out)
+        await wait_for("the host to see the viewer", lambda: f"JOINED {viewer_id}" in host.out, 1000)
         await viewer.data.send(
             "pointer", json.dumps({"x": 0.5, "y": 0.25, "buttons": 1}, separators=(",", ":")), reliable=False
         )

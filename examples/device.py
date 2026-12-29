@@ -51,7 +51,7 @@ async def main() -> None:
     center = ((WIDTH - SIZE) // 2, (HEIGHT - SIZE) // 2)
     state = {"square": center, "color": 0}
 
-    # Recentre when key presses stop for a second, the sender leaves, or the room is e-stopped.
+    # Recentre when key presses stop for a second, the sender leaves, or the room is paused.
     failsafe = conn.failsafe(topics=["key"], timeout_ms=1000)
 
     @failsafe.on("stop")

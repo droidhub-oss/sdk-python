@@ -1,7 +1,7 @@
 """
 Unit tests that need no server: the REST calls against a stubbed transport,
-and the LiveKit transport against a stand-in for LiveKit, to see what it
-publishes with. A port of sdk-js test/unit.test.mjs, plus RPC and retries.
+and connections against stand-ins for LiveKit and the relay, to see what they
+publish with. A port of sdk-js test/unit.test.mjs, plus RPC and retries.
 """
 
 from __future__ import annotations
@@ -11,15 +11,17 @@ import hashlib
 import hmac
 import json
 from typing import Any, Callable, Dict, List, Optional
+from unittest.mock import ANY
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
+from relay import FakeRelay, participant, relay, until  # noqa: F401  (relay is a fixture)
 
 import droidhub
-from droidhub import DroidHub, DroidHubError, Participant
-from droidhub._core import ConnectionCore, data_message, estop_from
-from droidhub._livekit import audio_publish_options, connect_livekit, video_publish_options
+from droidhub import DataMessage, DroidHub, DroidHubError, Participant
+from droidhub._core import ConnectionCore
+from droidhub._livekit import audio_publish_options, video_publish_options
 from droidhub._media import AudioPlan, VideoPlan
 
 # ----------------------------------------------------------------- helpers
@@ -118,7 +120,7 @@ async def test_every_rest_route() -> None:
     answers: Dict[str, Any] = {
         "room": {"id": "r"},
         "rooms": [],
-        "estop": {"at": "t", "reason": "x"},
+        "paused": {"at": "t", "reason": "x"},
         "sessions": [],
         "keys": [],
         "key": {"id": "k"},
@@ -140,9 +142,9 @@ async def test_every_rest_route() -> None:
         (room.get(), "GET", "/rooms/room_1", None),
         (room.update(name="New"), "PATCH", "/rooms/room_1", {"name": "New"}),
         (room.delete(), "DELETE", "/rooms/room_1", None),
-        (room.estop("drill"), "POST", "/rooms/room_1/estop", {"reason": "drill"}),
-        (room.estop(), "POST", "/rooms/room_1/estop", None),
-        (room.clear_estop(), "DELETE", "/rooms/room_1/estop", None),
+        (room.pause("drill"), "POST", "/rooms/room_1/pause", {"reason": "drill"}),
+        (room.pause(), "POST", "/rooms/room_1/pause", None),
+        (room.resume(), "DELETE", "/rooms/room_1/pause", None),
         (room.sessions(), "GET", "/rooms/room_1/sessions", None),
         (
             room.keys.create(can=["video.publish"], identity="cam", label="Cam", expires_in="2h"),
@@ -622,11 +624,9 @@ class FakeParticipant:
 
 
 class FakeLocal(FakeParticipant):
-    def __init__(self, published: List[Dict[str, Any]], sent: List[Dict[str, Any]]) -> None:
+    def __init__(self, published: List[Dict[str, Any]]) -> None:
         super().__init__("cam")
         self._published = published
-        self._sent = sent
-
         self.fails: Dict[str, Any] = {}
         """What a call raises instead of working ("publish_track"...), or a future it waits on first."""
 
@@ -650,10 +650,6 @@ class FakeLocal(FakeParticipant):
             raise LiveKitError("track not found")
         del self.track_publications[sid]
         self._published.append({"unpublished": sid})
-
-    async def publish_data(self, data: bytes, **kw: Any) -> None:
-        await self._fail("publish_data")
-        self._sent.append({"data": data, **kw})
 
 
 class FakeRtc:
@@ -681,7 +677,6 @@ class FakeRtc:
 
     def __init__(self) -> None:
         self.published: List[Dict[str, Any]] = []
-        self.sent: List[Dict[str, Any]] = []
         self.sources: List[Dict[str, Any]] = []
         self.frames: List[Any] = []
         self.audio_sources: List[Any] = []
@@ -697,10 +692,9 @@ class FakeRtc:
                 Room.last = self
                 rtc.room = self
                 self.remote_participants: Dict[str, FakeParticipant] = dict(rtc.already_there)
-                self.metadata = ""
                 self.left = 0
                 self.disconnect_failure: Optional[Exception] = None
-                self.local_participant = FakeLocal(rtc.published, rtc.sent)
+                self.local_participant = FakeLocal(rtc.published)
                 self.handlers: Dict[str, List[Callable[..., Any]]] = {}
                 self.connected_with: Any = None
 
@@ -721,15 +715,6 @@ class FakeRtc:
                 if self.disconnect_failure:
                     raise self.disconnect_failure
                 self.fire("disconnected", 1)
-
-            def disconnected_by(self, local: FakeLocal, call: str, error: Exception) -> None:
-                """The room ends during this call, which then fails."""
-
-                async def fail(*_: Any, **__: Any) -> None:
-                    self.fire("disconnected", 4)
-                    raise error
-
-                setattr(local, call, fail)
 
         class VideoSource:
             def __init__(self, width: int, height: int) -> None:
@@ -778,11 +763,6 @@ class FakeRtc:
                 if rtc.stream_failure:
                     raise rtc.stream_failure
 
-        class DisconnectReason:
-            @staticmethod
-            def Name(value: int) -> str:  # noqa: N802
-                return {1: "CLIENT_INITIATED"}.get(value, str(value))
-
         self.Room = Room
         self.VideoSource = VideoSource
         self.AudioSource = AudioSource
@@ -791,16 +771,15 @@ class FakeRtc:
         self.VideoFrame = VideoFrame
         self.AudioFrame = AudioFrame
         self.VideoStream = self.AudioStream = VideoStream
-        self.DisconnectReason = DisconnectReason
         self.room: Any = None
 
     def last(self) -> Dict[str, Any]:
         return dict(self.published[-1]["options"])
 
 
-async def test_publish_with_room_settings() -> None:
+async def test_publish_with_room_settings(relay: FakeRelay) -> None:  # noqa: F811
     rtc = FakeRtc()
-    conn = await connect_livekit(rtc, grant_with(MEDIA))  # type: ignore[arg-type]
+    conn = await relay.join(rtc, grant_with(MEDIA))
     assert rtc.room.connected_with == ("wss://media.test", "token", {"auto_subscribe": False, "dynacast": False})
     assert (
         conn.media is not None and conn.media["video"]["codec"] == "h264" and conn.media["audio"]["quality"] == "music"
@@ -850,19 +829,19 @@ async def test_publish_with_room_settings() -> None:
     assert isinstance(microphone, DroidHubError) and microphone.code == "invalid_request"
 
 
-async def test_room_bitrate_scales() -> None:
+async def test_room_bitrate_scales(relay: FakeRelay) -> None:  # noqa: F811
     explicit = {**MEDIA, "video": {**MEDIA["video"], "maxBitrateKbps": 1000}}
     rtc = FakeRtc()
-    conn = await connect_livekit(rtc, grant_with(explicit))  # type: ignore[arg-type]
+    conn = await relay.join(rtc, grant_with(explicit))
     await conn.video.publish({"width": 1280, "height": 720}, framerate=60)
     assert rtc.last()["video_encoding"] == {"max_bitrate": 1_500_000, "max_framerate": 60}, (
         "a room's own bitrate scales with a new framerate"
     )
 
 
-async def test_older_server() -> None:
+async def test_older_server(relay: FakeRelay) -> None:  # noqa: F811
     rtc = FakeRtc()
-    conn = await connect_livekit(rtc, grant_with(None))  # type: ignore[arg-type]
+    conn = await relay.join(rtc, grant_with(None))
     assert conn.media is None
     await conn.video.publish({"width": 320, "height": 180})
     assert rtc.last() == {"source": 1}
@@ -900,9 +879,9 @@ def test_real_livekit_encoding() -> None:
     assert audio == {"audioEncoding": {"maxBitrate": "48000"}, "dtx": False, "source": "SOURCE_MICROPHONE"}, audio
 
 
-async def test_frames_and_mute() -> None:
+async def test_frames_and_mute(relay: FakeRelay) -> None:  # noqa: F811
     rtc = FakeRtc()
-    conn = await connect_livekit(rtc, grant_with(None))  # type: ignore[arg-type]
+    conn = await relay.join(rtc, grant_with(None))
     from droidhub import AudioFormat, AudioFrame, FrameSource, VideoFrame
 
     video = await conn.video.publish(FrameSource(8, 4))
@@ -931,51 +910,46 @@ def failed(err: Optional[BaseException], code: str, cause: Any = None) -> DroidH
     """Checks an error is the SDK's own, with this code, and with LiveKit's original kept as its cause."""
     assert isinstance(err, DroidHubError), repr(err)
     assert err.code == code, repr(err)
-    assert err.__cause__ is cause
+    assert err.__cause__ is cause or cause is ANY
     return err
 
 
 EVERYTHING = ["video.publish", "audio.publish", "video.receive", "audio.receive", "data.publish"]
 
 
-async def test_livekit_refusals_are_droidhub_errors() -> None:
+async def test_livekit_refusals_are_droidhub_errors(relay: FakeRelay) -> None:  # noqa: F811
     from droidhub import AudioFormat, FrameSource
 
     rtc = FakeRtc()
-    conn = await connect_livekit(rtc, grant_with(None, can=EVERYTHING))  # type: ignore[arg-type]
+    conn = await relay.join(rtc, grant_with(None, can=EVERYTHING))
     local = rtc.room.local_participant
     camera = await conn.video.publish(FrameSource(64, 64))
     mic = await conn.audio.publish(AudioFormat(48000, 1))
 
     refused = LiveKitError("engine is closed")
-    local.fails = {"publish_track": refused, "unpublish_track": refused, "publish_data": refused}
-    err = failed(await rejects(conn.data.send("t", "x")), "send_failed", refused)
+    local.fails = {"publish_track": refused, "unpublish_track": refused}
+    err = failed(await rejects(conn.video.publish(FrameSource(64, 64))), "publish_failed", refused)
     assert err.status == 0 and "engine is closed" in err.message
-    failed(await rejects(conn.rpc.call("host", "battery")), "send_failed", refused)
-    assert conn._core.rpc._pending == {}, "a call that wasn't sent isn't left waiting"
-    failed(await rejects(conn.video.publish(FrameSource(64, 64))), "publish_failed", refused)
     failed(await rejects(conn.audio.publish(AudioFormat(48000, 1))), "publish_failed", refused)
     failed(await rejects(camera.stop()), "publish_failed", refused)
     failed(await rejects(mic.stop()), "publish_failed", refused)
 
     silent = AssertionError()
-    local.fails = {"publish_data": silent}
-    assert "AssertionError" in failed(await rejects(conn.data.send("t", "x")), "send_failed", silent).message
-    bad_argument = TypeError("expected a str")
-    local.fails = {"publish_data": bad_argument}
-    failed(await rejects(conn.data.send("t", "x", to=[5])), "invalid_request", bad_argument)  # type: ignore[list-item]
-
-    # The connection ended while LiveKit was failing: that's the reason to give.
-    local.fails = {}
-    rtc.room.disconnected_by(local, "publish_data", refused)
-    failed(await rejects(conn.data.send("t", "x")), "not_connected", refused)
+    local.fails = {"publish_track": silent}
+    assert (
+        "AssertionError"
+        in failed(await rejects(conn.video.publish(FrameSource(64, 64))), "publish_failed", silent).message
+    )
+    bad_argument = TypeError("expected an int")
+    local.fails = {"publish_track": bad_argument}
+    failed(await rejects(conn.video.publish(FrameSource(64, 64))), "invalid_request", bad_argument)
 
 
-async def test_nothing_waits_on_an_ended_connection() -> None:
+async def test_nothing_waits_on_an_ended_connection(relay: FakeRelay) -> None:  # noqa: F811
     from droidhub import AudioFormat, FrameSource
 
     rtc = FakeRtc()
-    conn = await connect_livekit(rtc, grant_with(None, can=EVERYTHING))  # type: ignore[arg-type]
+    conn = await relay.join(rtc, grant_with(None, can=EVERYTHING))
     local = rtc.room.local_participant
     camera = await conn.video.publish(FrameSource(64, 64))
     mic = await conn.audio.publish(AudioFormat(48000, 1))
@@ -997,13 +971,15 @@ async def test_nothing_waits_on_an_ended_connection() -> None:
     await asyncio.wait_for(camera.stop(), 1)
     await asyncio.wait_for(mic.stop(), 1)
     failed(await rejects(conn.rpc.call("host", "battery")), "not_connected")
+    assert conn._core.rpc._pending == {}, "a call that wasn't sent isn't left waiting"
+    await until("the data link to go with it", lambda: relay.last.closed)
 
 
-async def test_stop() -> None:
+async def test_stop(relay: FakeRelay) -> None:  # noqa: F811
     from droidhub import AudioFormat, AudioFrame, FrameSource
 
     rtc = FakeRtc()
-    conn = await connect_livekit(rtc, grant_with(None))  # type: ignore[arg-type]
+    conn = await relay.join(rtc, grant_with(None))
     local = rtc.room.local_participant
     camera = await conn.video.publish(FrameSource(64, 64))
     await camera.stop()
@@ -1039,11 +1015,11 @@ async def test_stop() -> None:
     assert local.track_publications == {}
 
 
-async def test_bad_frames_and_formats() -> None:
+async def test_bad_frames_and_formats(relay: FakeRelay) -> None:  # noqa: F811
     from droidhub import AudioFormat, AudioFrame, FrameSource, VideoFrame
 
     rtc = FakeRtc()
-    conn = await connect_livekit(rtc, grant_with(None, can=EVERYTHING))  # type: ignore[arg-type]
+    conn = await relay.join(rtc, grant_with(None, can=EVERYTHING))
     # WebRTC aborts the process on these: they must never reach it.
     for width, height in ((0, 0), (-1, 5), (3, 64), (64, 3)):
         failed(await rejects(conn.video.publish(FrameSource(width, height))), "invalid_request")
@@ -1052,7 +1028,7 @@ async def test_bad_frames_and_formats() -> None:
     assert rtc.sources == [] and rtc.published == []
 
     camera = await conn.video.publish(FrameSource(4, 4))
-    for frame in (VideoFrame(0, 0, b""), VideoFrame(3, 4, bytes(48)), VideoFrame(4, 4, [0] * 64)):  # type: ignore[arg-type]
+    for frame in (VideoFrame(0, 0, b""), VideoFrame(3, 4, bytes(48)), VideoFrame(4, 4, [0] * 64)):
         with pytest.raises(DroidHubError) as caught:
             camera.push_frame(frame)
         assert caught.value.code == "invalid_request"
@@ -1062,9 +1038,9 @@ async def test_bad_frames_and_formats() -> None:
     assert isinstance(err, DroidHubError) and err.code == "invalid_request" and isinstance(err.__cause__, TypeError)
 
 
-async def test_reading_failures() -> None:
+async def test_reading_failures(relay: FakeRelay) -> None:  # noqa: F811
     rtc = FakeRtc()
-    conn = await connect_livekit(rtc, grant_with(None, can=EVERYTHING))  # type: ignore[arg-type]
+    conn = await relay.join(rtc, grant_with(None, can=EVERYTHING))
     host = FakeParticipant("host")
     for kind, sid in ((FakeRtc.TrackKind.KIND_VIDEO, "TR_v"), (FakeRtc.TrackKind.KIND_AUDIO, "TR_a")):
         track = type("Track", (), {"kind": kind})()
@@ -1080,11 +1056,11 @@ async def test_reading_failures() -> None:
     failed(await rejects(sound.frames().__anext__()), "not_connected", rtc.stream_failure)
 
 
-async def test_joining_and_leaving_failures(caplog: pytest.LogCaptureFixture) -> None:
+async def test_joining_and_leaving_failures(relay: FakeRelay, caplog: pytest.LogCaptureFixture) -> None:  # noqa: F811
     refused = LiveKitError("401 Unauthorized")
     rtc = FakeRtc()
     rtc.connect_failure = refused
-    err = failed(await rejects(connect_livekit(rtc, grant_with(None))), "connect_failed", refused)  # type: ignore[arg-type]
+    err = failed(await rejects(relay.join(rtc, grant_with(None))), "connect_failed", refused)
     assert "401 Unauthorized" in err.message
 
     # Joined, then LiveKit failed: the room isn't left behind, connected.
@@ -1099,12 +1075,12 @@ async def test_joining_and_leaving_failures(caplog: pytest.LogCaptureFixture) ->
     host = FakeParticipant("host")
     host.track_publications = {"v": broken}
     rtc.already_there = {"host": host}
-    failed(await rejects(connect_livekit(rtc, grant_with(None, can=["video.receive"]))), "connect_failed", subscribing)  # type: ignore[arg-type]
+    failed(await rejects(relay.join(rtc, grant_with(None, can=["video.receive"]))), "connect_failed", subscribing)
     assert rtc.room.left == 1
 
     # disconnect() always ends the connection, so `async with` never hides the app's own error.
     rtc = FakeRtc()
-    conn = await connect_livekit(rtc, grant_with(None))  # type: ignore[arg-type]
+    conn = await relay.join(rtc, grant_with(None))
     rtc.room.disconnect_failure = RuntimeError("the native runtime cannot be used across fork()")
     with pytest.raises(KeyError):
         async with conn:
@@ -1112,12 +1088,12 @@ async def test_joining_and_leaving_failures(caplog: pytest.LogCaptureFixture) ->
     assert conn.state == "disconnected" and "leaving the room failed" in caplog.text
 
 
-async def test_data_limits() -> None:
-    rtc = FakeRtc()
-    conn = await connect_livekit(rtc, grant_with(None, can=["data.publish"]))  # type: ignore[arg-type]
+async def test_data_limits(relay: FakeRelay) -> None:  # noqa: F811
+    conn = await relay.join(FakeRtc(), grant_with(None, can=["data.publish"]))
     await conn.data.send("t" * 128, b"x" * 15360)
     await conn.data.send("é" * 128, "é" * 7680)
-    assert len(rtc.sent) == 2 and len(rtc.sent[1]["data"]) == 15360, "a topic counts characters, a payload bytes"
+    sent = await relay.last.got(2)
+    assert len(sent[1]["text"].encode()) == 15360, "a topic counts characters, a payload bytes"
 
     for payload in (b"x" * 15361, "é" * 7681, bytearray(20000), memoryview(bytes(70000))):
         for reliable in (True, False):
@@ -1126,11 +1102,11 @@ async def test_data_limits() -> None:
     for topic in ("", "t" * 129, None, 5):
         failed(await rejects(conn.data.send(topic, "x")), "invalid_request")  # type: ignore[arg-type]
     failed(await rejects(conn.rpc.call("host", "print", "x" * 15360)), "payload_too_large")
-    assert len(rtc.sent) == 2, "refused before anything is sent"
 
     # An older reason to refuse still wins (DATA-5).
-    rtc.room.fire("room_metadata_changed", "", json.dumps({"droidhub": {"estop": {"at": "t1", "reason": None}}}))
-    failed(await rejects(conn.data.send("", b"x" * 15361)), "estopped")
+    await relay.last.push({"t": "paused", "paused": {"at": "t1", "reason": None}})
+    failed(await rejects(conn.data.send("", b"x" * 15361)), "room_paused")
+    assert len(relay.last.messages) == 2, "refused before anything is sent"
 
 
 async def test_rpc_answer_too_large() -> None:
@@ -1149,35 +1125,21 @@ async def test_rpc_answer_too_large() -> None:
     assert isinstance(err, DroidHubError) and err.code == "payload_too_large"
 
 
-async def test_capability_refusals_and_data() -> None:
-    rtc = FakeRtc()
-    conn = await connect_livekit(rtc, grant_with(None, can=["video.receive"]))  # type: ignore[arg-type]
-    refused = await rejects(conn.video.publish({"width": 10, "height": 10}))
-    assert isinstance(refused, DroidHubError) and refused.code == "insufficient_capability" and refused.status == 403
-    no_data = await rejects(conn.data.send("t", "x"))
-    assert isinstance(no_data, DroidHubError) and no_data.code == "insufficient_capability"
+async def test_capability_refusals_and_data(relay: FakeRelay) -> None:  # noqa: F811
+    conn = await relay.join(FakeRtc(), grant_with(None, can=["video.receive"]))
+    refused = failed(await rejects(conn.video.publish({"width": 10, "height": 10})), "insufficient_capability")
+    assert refused.status == 403
+    failed(await rejects(conn.data.send("t", "x")), "insufficient_capability")
 
     rtc = FakeRtc()
-    conn = await connect_livekit(rtc, grant_with(None, can=["data.publish"]))  # type: ignore[arg-type]
-    await conn.data.send("pointer", '{"x":1}', to=["host"], reliable=False)
-    assert rtc.sent[-1] == {
-        "data": b'{"x":1}',
-        "reliable": False,
-        "topic": "pointer",
-        "destination_identities": ["host"],
-    }
-    await conn.data.send("pointer", b"\x01")
-    assert rtc.sent[-1]["reliable"] is True
-    assert rtc.sent[-1]["destination_identities"] == [], "everyone; LiveKit before 1.4.0 can't take None"
-
-    estops: List[Any] = []
-    conn.on("estop", estops.append)
-    rtc.room.fire("room_metadata_changed", "", json.dumps({"droidhub": {"estop": {"at": "t1", "reason": "drill"}}}))
-    assert conn.estop == {"at": "t1", "reason": "drill"} and estops == [{"at": "t1", "reason": "drill"}]
-    estopped = await rejects(conn.data.send("t", "x"))
-    assert isinstance(estopped, DroidHubError) and estopped.code == "estopped" and estopped.status == 409
-    rtc.room.fire("room_metadata_changed", "", "{}")
-    assert conn.estop is None and estops[-1] is None
+    conn = await relay.join(rtc, grant_with(None, can=["data.publish"]))
+    pauses: List[Any] = []
+    conn.on("paused", pauses.append)
+    await relay.last.push({"t": "paused", "paused": {"at": "t1", "reason": "drill"}})
+    assert conn.paused == {"at": "t1", "reason": "drill"} and pauses == [{"at": "t1", "reason": "drill"}]
+    assert failed(await rejects(conn.data.send("t", "x")), "room_paused").status == 409
+    await relay.last.push({"t": "paused", "paused": None})
+    assert conn.paused is None and pauses[-1] is None
 
     got: List[Any] = []
     every: List[Any] = []
@@ -1187,23 +1149,20 @@ async def test_capability_refusals_and_data() -> None:
     def star(message: Any) -> None:
         every.append(message)
 
-    packet = type("Packet", (), {"data": b'{"x":2}', "topic": "pointer", "participant": FakeParticipant("viewer")})()
-    rtc.room.fire("data_received", packet)
+    await relay.last.push({"t": "data", "topic": "pointer", "from": "viewer", "text": '{"x":2}'})
     assert got[0].from_ == "viewer" and got[0].json() == {"x": 2} and got[0].text() == '{"x":2}' and len(every) == 1
     off()
-    server = type("Packet", (), {"data": b"hi", "topic": None, "participant": None})()
-    rtc.room.fire("data_received", server)
-    assert len(got) == 1 and every[-1].from_ is None and every[-1].topic == "", "a server's message has no sender"
+    await relay.last.push({"t": "data", "topic": "pointer", "from": None, "text": "hi"})
+    assert len(got) == 1 and every[-1].from_ is None, "a server's message has no sender"
 
     left: List[str] = []
     conn.on("disconnected", left.append)
     await conn.disconnect()
-    assert conn.state == "disconnected" and left == ["CLIENT_INITIATED"]
-    ended = await rejects(conn.data.send("t", "x"))
-    assert isinstance(ended, DroidHubError) and ended.code == "not_connected"
+    assert conn.state == "disconnected" and left == ["client"] and rtc.room.left == 1
+    failed(await rejects(conn.data.send("t", "x")), "not_connected")
 
 
-async def test_capabilities_and_subscriptions() -> None:
+async def test_capabilities_and_subscriptions(relay: FakeRelay) -> None:  # noqa: F811
     rtc = FakeRtc()
     remote = FakeParticipant("host", metadata=json.dumps({"can": ["video.publish"], "camera": "front"}), name="Host")
     pub_video = FakePublication("TR_v", FakeRtc.TrackKind.KIND_VIDEO, name="front")
@@ -1219,7 +1178,8 @@ async def test_capabilities_and_subscriptions() -> None:
         return room
 
     rtc.Room = room_with_host  # type: ignore[method-assign]
-    conn = await connect_livekit(rtc, grant_with(None, can=["video.receive"]))  # type: ignore[arg-type]
+    relay.answer = lambda c: [relay.ready(c, participants=[participant("host", "Host", ["video.publish"], "front")])]
+    conn = await relay.join(rtc, grant_with(None, can=["video.receive"]))
     assert pub_video.subscribed == [True] and pub_audio.subscribed == []
     assert conn.participants() == [Participant(identity="host", name="Host", can=["video.publish"], video="front")]
 
@@ -1240,7 +1200,7 @@ async def test_capabilities_and_subscriptions() -> None:
     rtc.room.fire("track_unsubscribed", track, pub_video, remote)
     assert ended == streams and conn.video.streams() == []
 
-    # The server adds audio.publish: metadata first, then the permission.
+    # The server adds audio.publish: the relay says so first, then the media server, in two steps.
     changes: List[Any] = []
     conn.on("capabilities", changes.append)
     local = rtc.room.local_participant
@@ -1251,6 +1211,9 @@ async def test_capabilities_and_subscriptions() -> None:
         True,
         [],
     )
+    local.metadata = json.dumps({"can": ["video.receive"]})
+    rtc.room.fire("participant_permissions_changed", local, local.permissions)
+    await relay.last.push({"t": "can", "can": ["video.receive", "audio.publish"]})
     local.metadata = json.dumps({"can": ["video.receive", "audio.publish"]})
     rtc.room.fire("participant_metadata_changed", local, "", local.metadata)
     assert changes == [] and conn.can == ("video.receive",), "nothing counts before the media server allows it"
@@ -1258,43 +1221,73 @@ async def test_capabilities_and_subscriptions() -> None:
     rtc.room.fire("participant_permissions_changed", local, local.permissions)
     assert changes == [("video.receive", "audio.publish")] and conn.can == ("video.receive", "audio.publish")
 
-    # audio.receive rides the one subscribe permission: it counts at once, and subscribes.
+    # audio.receive, the other way round.
     local.metadata = json.dumps({"can": ["video.receive", "audio.publish", "audio.receive"]})
     rtc.room.fire("participant_metadata_changed", local, "", local.metadata)
+    assert len(changes) == 1, "nor before the platform does"
+    await relay.last.push({"t": "can", "can": ["video.receive", "audio.publish", "audio.receive"]})
     assert conn.can == ("video.receive", "audio.publish", "audio.receive") and len(changes) == 2
     assert pub_audio.subscribed == [True], "and it subscribes to the kind it can now receive"
 
-    # Taking one away counts at once.
-    local.metadata = json.dumps({"can": ["video.receive"]})
-    rtc.room.fire("participant_metadata_changed", local, "", local.metadata)
+    # Taking one away counts at once, whoever says so first.
+    await relay.last.push({"t": "can", "can": ["video.receive"]})
     assert conn.can == ("video.receive",) and len(changes) == 3
 
     updated: List[Participant] = []
     conn.on("participant.updated", updated.append)
-    rtc.room.fire("participant_metadata_changed", remote, "", json.dumps({"can": ["data.publish"]}))
-    assert updated[0].identity == "host" and updated[0].can == ["data.publish"]
+    await relay.last.push({"t": "updated", "participant": participant("host")})
+    assert updated[0].identity == "host" and updated[0].can == ["data.publish"] and conn.participants() == updated
 
     joined: List[Participant] = []
     conn.on("participant.joined", joined.append)
-    rtc.room.fire("participant_connected", FakeParticipant("guest_1"))
+    await relay.last.push({"t": "joined", "participant": participant("guest_1")})
     assert joined[0].identity == "guest_1" and joined[0].name is None and joined[0].video is None
 
 
-async def test_reconnect_events() -> None:
+async def test_two_links_one_state(relay: FakeRelay) -> None:  # noqa: F811
+    """The connection is up while both its links are."""
     rtc = FakeRtc()
-    conn = await connect_livekit(rtc, grant_with(None))  # type: ignore[arg-type]
+    conn = await relay.join(rtc, grant_with(None, can=["video.publish", "data.publish"]))
     seen: List[str] = []
     conn.on("reconnecting", lambda: seen.append("reconnecting"))
     conn.on("reconnected", lambda: seen.append("reconnected"))
     rtc.room.fire("reconnecting")
     assert conn.state == "reconnecting"
+    await conn.data.send("t", "still")
+    assert len(await relay.last.got(1)) == 1, "data needs only the data link"
+    await relay.last.push({"t": "link", "state": "reconnecting"})
     rtc.room.fire("reconnected")
+    assert conn.state == "reconnecting" and seen == ["reconnecting"], "one is back, the other isn't"
+    await relay.last.push({"t": "link", "state": "connected"})
     assert conn.state == "connected" and seen == ["reconnecting", "reconnected"]
 
 
-async def test_async_handlers() -> None:
+@pytest.mark.parametrize(
+    "reason, said",
+    [
+        (1, "client"),
+        (2, "superseded"),
+        (3, "server_shutdown"),
+        (4, "removed"),
+        (5, "room_closed"),
+        (10, "room_closed"),
+        (14, "network"),
+        (None, "network"),
+    ],
+)
+async def test_media_that_ends(relay: FakeRelay, reason: Any, said: str) -> None:  # noqa: F811
     rtc = FakeRtc()
-    conn = await connect_livekit(rtc, grant_with(None))  # type: ignore[arg-type]
+    conn = await relay.join(rtc, grant_with(None))
+    seen: List[str] = []
+    conn.on("disconnected", seen.append)
+    rtc.room.fire("disconnected", reason)
+    assert seen == [said] and conn.state == "disconnected"
+    await until("the data link to go too", lambda: relay.last.closed)
+
+
+async def test_async_handlers(relay: FakeRelay) -> None:  # noqa: F811
+    rtc = FakeRtc()
+    conn = await relay.join(rtc, grant_with(None))
     seen: List[str] = []
 
     async def handler(participant: Participant) -> None:
@@ -1302,12 +1295,11 @@ async def test_async_handlers() -> None:
         seen.append(participant.identity)
 
     conn.on("participant.left", handler)
-    rtc.room.fire("participant_disconnected", FakeParticipant("p"))
-    await asyncio.sleep(0.01)
+    await relay.last.push({"t": "left", "participant": participant("p")})
     assert seen == ["p"], "an async handler runs on the loop"
 
 
-async def test_missing_livekit(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_missing_livekit(relay: FakeRelay, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
     import builtins
 
     real_import = builtins.__import__
@@ -1318,32 +1310,61 @@ async def test_missing_livekit(monkeypatch: pytest.MonkeyPatch) -> None:
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", no_livekit)
-    dh, _ = stubbed(ok(grant_with(None)))
-    err = await rejects(dh.room("room_1").connect(identity="x"))
-    assert isinstance(err, DroidHubError) and err.code == "missing_dependency" and "droidhub[rtc]" in err.message
+    data = {"kind": "websocket", "url": relay.url, "token": "t"}
+    dh, _ = stubbed(ok(grant_with(None, data=data)))
+    err = failed(await rejects(dh.room("room_1").connect(identity="x")), "missing_dependency", ANY)
+    assert "droidhub[rtc]" in err.message
 
-    dh, _ = stubbed(ok({**grant_with(None), "transport": {"kind": "rapidvideo", "url": "x", "token": "y"}}))
-    err = await rejects(dh.room("room_1").connect(identity="x"))
-    assert isinstance(err, DroidHubError) and err.code == "unsupported_transport"
+    dh, _ = stubbed(ok(grant_with(None, data=data, transport={"kind": "rapidvideo", "url": "x", "token": "y"})))
+    failed(await rejects(dh.room("room_1").connect(identity="x")), "unsupported_transport")
+
+    # Data alone needs none of it.
+    dh, _ = stubbed(ok(grant_with(None, data=data, transport=None, can=["data.publish"])))
+    conn = await dh.room("room_1").connect(identity="x")
+    await conn.data.send("t", "x")
+    assert len(await relay.last.got(1)) == 1
+    relay.can = ["data.publish", "video.publish"]
+    await relay.last.push({"t": "can", "can": relay.can})
+    failed(await rejects(conn.video.publish({"width": 10, "height": 10})), "media_fixed")
+    await conn.disconnect()
 
 
 # ---------------------------------------------------------------------- RPC
+
+
+class Wire:
+    """A data link, as far as a connection's core can tell: what's sent goes to ``carry``."""
+
+    up = True
+
+    def __init__(self, carry: Callable[..., None]) -> None:
+        self._carry = carry
+
+    async def send(self, topic: str, payload: Any, to: Optional[List[str]], reliable: bool) -> None:
+        self._carry(topic, payload.encode() if isinstance(payload, str) else payload, to)
+
+
+def core(carry: Callable[..., None] = lambda *_: None, identity: str = "cam") -> ConnectionCore:
+    made = ConnectionCore(grant_with(None, identity=identity, can=["data.publish"]))
+    made.link = Wire(carry)
+    made.start()
+    return made
 
 
 def linked_pair() -> tuple[ConnectionCore, ConnectionCore]:
     """Two connections whose data reaches each other, as a room would carry it."""
     cores: Dict[str, ConnectionCore] = {}
 
-    def sender(me: str) -> Any:
-        async def send(topic: str, data: bytes, to: Optional[List[str]], reliable: bool) -> None:
-            for identity, core in cores.items():
+    def carrier(me: str) -> Any:
+        def carry(topic: str, data: bytes, to: Optional[List[str]]) -> None:
+            for identity, other in cores.items():
                 if identity != me and (to is None or identity in to):
-                    asyncio.get_running_loop().call_soon(core.receive, data_message(topic, me, data))
+                    asyncio.get_running_loop().call_soon(other.receive, DataMessage(topic, me, data))
 
-        return send
+        return carry
 
     for identity in ("caller", "device"):
-        cores[identity] = ConnectionCore(grant_with(None, identity=identity, can=["data.publish"]), sender(identity))
+        cores[identity] = core(carrier(identity), identity)
     return cores["caller"], cores["device"]
 
 
@@ -1387,7 +1408,7 @@ async def test_rpc() -> None:
 
     pending = asyncio.ensure_future(caller.rpc.call("nobody", "move"))
     await asyncio.sleep(0.01)
-    caller.link("disconnected", "client")
+    caller.end("client")
     err = await rejects(pending)
     assert isinstance(err, DroidHubError) and err.code == "not_connected", "a disconnect ends pending calls"
 
@@ -1398,22 +1419,19 @@ async def test_rpc_answer_only_from_callee() -> None:
     await asyncio.sleep(0.005)
     call_id = next(iter(caller.rpc._pending))
     forged = json.dumps({"rpc": 1, "kind": "res", "id": call_id, "ok": True, "payload": "forged"}).encode()
-    caller.receive(data_message("dh.rpc", "intruder", forged))
+    caller.receive(DataMessage("dh.rpc", "intruder", forged))
     err = await rejects(pending)
     assert isinstance(err, DroidHubError) and err.code == "rpc_timeout", "only the connection called can answer"
 
 
-async def test_rpc_sender_comes_from_the_media_server() -> None:
+async def test_rpc_sender_comes_from_the_relay() -> None:
     sent: List[Any] = []
 
-    async def send(topic: str, data: bytes, to: Any, reliable: bool) -> None:
-        sent.append((topic, data, to))
-
-    c = ConnectionCore(grant_with(None, can=["data.publish"]), send)
+    c = core(lambda *message: sent.append(message))
     called = []
     c.rpc.handle("battery", lambda payload, ctx: called.append(ctx.from_) or 1)
     claim = {"rpc": 1, "kind": "req", "id": "r1", "method": "battery", "from": "admin", "payload": None}
-    c.receive(data_message("dh.rpc", None, json.dumps(claim).encode()))
+    c.receive(DataMessage("dh.rpc", None, json.dumps(claim).encode()))
     await asyncio.sleep(0.01)
     assert called == [] and sent == [], "a request whose sender isn't known goes unanswered, whatever it claims"
 
@@ -1421,7 +1439,7 @@ async def test_rpc_sender_comes_from_the_media_server() -> None:
     await asyncio.sleep(0.005)
     call_id = next(iter(c.rpc._pending))
     forged = json.dumps({"rpc": 1, "kind": "res", "id": call_id, "ok": True, "payload": "forged"}).encode()
-    c.receive(data_message("dh.rpc", None, forged))
+    c.receive(DataMessage("dh.rpc", None, forged))
     err = await rejects(pending)
     assert isinstance(err, DroidHubError) and err.code == "rpc_timeout", (
         "an answer whose sender isn't known doesn't count"
@@ -1433,21 +1451,12 @@ async def test_rpc_sender_comes_from_the_media_server() -> None:
 BYTES = b"{}"
 
 
-def core() -> ConnectionCore:
-    async def send(*_: Any) -> None:
-        pass
-
-    return ConnectionCore(grant_with(None, can=["data.publish"]), send)
-
-
 def feed(c: ConnectionCore, topic: str = "drive", sender: Optional[str] = "pilot") -> None:
-    c.receive(data_message(topic, sender, BYTES))
+    c.receive(DataMessage(topic, sender, BYTES))
 
 
-def estop(c: ConnectionCore, on: bool) -> None:
-    c.room_metadata(
-        json.dumps({"droidhub": {"estop": {"at": "2026-12-17T00:00:00Z", "reason": "test"}}}) if on else "{}"
-    )
+def pause(c: ConnectionCore, on: bool) -> None:
+    c.set_paused({"at": "2026-12-17T00:00:00Z", "reason": "test"} if on else None)
 
 
 def watch(c: Any, **options: Any) -> tuple[Any, List[str]]:
@@ -1471,9 +1480,9 @@ async def test_failsafe_timeout_and_resume() -> None:
     assert failsafe.state == "active" and seen == [], "input inside the timeout keeps it active"
     await asyncio.sleep(0.06)
     assert seen == ["stop:timeout"] and failsafe.state == "stopped" and failsafe.reason == "timeout"
-    estop(c, True)
+    pause(c, True)
     assert seen == ["stop:timeout"], "a second reason while stopped doesn't fire again"
-    estop(c, False)
+    pause(c, False)
     feed(c)
     assert seen == ["stop:timeout", "resume"] and failsafe.state == "active" and failsafe.reason is None
     failsafe.close()
@@ -1496,7 +1505,7 @@ async def test_failsafe_topics() -> None:
 async def test_failsafe_rpc_not_input() -> None:
     c = core()
     failsafe, _ = watch(c, timeout_ms=0)
-    c.receive(data_message("dh.rpc", "pilot", b'{"rpc":1,"kind":"res","id":"x","ok":true}'))
+    c.receive(DataMessage("dh.rpc", "pilot", b'{"rpc":1,"kind":"res","id":"x","ok":true}'))
     assert failsafe.state == "idle", "RPC isn't input, even with every topic watched"
     feed(c, "dh.hb")
     feed(c, "dh.anything")
@@ -1541,46 +1550,17 @@ async def test_failsafe_server_input() -> None:
     assert failsafe.state == "active" and seen == [], "input from a server has no sender to leave"
 
 
-def test_estop_from_room_state() -> None:
-    def meta(state: Any) -> str:
-        return json.dumps({"droidhub": state})
-
-    at = "2026-12-29T10:00:00Z"
-    assert estop_from(None) is None and estop_from("not json") is None and estop_from('{"other":1}') is None
-    assert estop_from(meta({"v": 1, "controller": None, "estop": None})) is None, "v1, clear"
-    assert estop_from(meta({"v": 1, "estop": {"at": at, "reason": "test"}})) == {"at": at, "reason": "test"}
-    assert estop_from(meta({"estop": {"at": at, "reason": None}})) == {"at": at, "reason": None}, (
-        "ESTOP-4: no v (an older server) reads as usual"
-    )
-    assert estop_from(meta({"estop": None})) is None
-    for v in (2, "1", None, 1.0, 1.5, True):
-        got = estop_from(meta({"v": v, "estop": None}))
-        assert got is not None and "update" in (got["reason"] or ""), f"ESTOP-4: v={v!r} fails safe, as e-stopped"
-
-
-async def test_unknown_room_state_estops() -> None:
-    c = core()
-    seen: List[Any] = []
-    c.events.on("estop", seen.append)
-    c.room_metadata(json.dumps({"droidhub": {"v": 2, "estop": None}}))
-    err = await rejects(c.send("drive", "{}"))
-    assert c.estop is not None and len(seen) == 1, "ESTOP-4: a room state this SDK can't read e-stops the connection"
-    assert isinstance(err, DroidHubError) and err.code == "estopped"
-    c.room_metadata(json.dumps({"droidhub": {"v": 1, "estop": None}}))
-    assert c.estop is None and seen[-1] is None, "and a readable one clears it"
-
-
-async def test_failsafe_estop() -> None:
+async def test_failsafe_pause() -> None:
     c = core()
     failsafe, seen = watch(c)
-    estop(c, True)
-    assert seen == ["stop:estop"] and failsafe.reason == "estop", "the e-stop stops it even before any input"
+    pause(c, True)
+    assert seen == ["stop:paused"] and failsafe.reason == "paused", "a pause stops it even before any input"
     feed(c)
-    assert failsafe.state == "stopped" and len(seen) == 1, "input while e-stopped doesn't resume it"
-    estop(c, False)
-    assert failsafe.state == "stopped", "clearing the e-stop waits for input"
+    assert failsafe.state == "stopped" and len(seen) == 1, "input while paused doesn't resume it"
+    pause(c, False)
+    assert failsafe.state == "stopped", "resuming the room waits for input"
     feed(c)
-    assert seen == ["stop:estop", "resume"]
+    assert seen == ["stop:paused", "resume"]
     failsafe.close()
 
 
@@ -1588,11 +1568,11 @@ async def test_failsafe_link() -> None:
     c = core()
     failsafe, seen = watch(c)
     feed(c)
-    c.link("reconnecting")
+    c.link_state("data", "reconnecting")
     assert seen == ["stop:reconnecting"]
     feed(c)
     assert failsafe.state == "stopped", "input while reconnecting doesn't resume it"
-    c.link("connected")
+    c.link_state("data", "connected")
     assert failsafe.state == "stopped" and len(seen) == 1, "reconnecting waits for input"
     feed(c)
     assert seen == ["stop:reconnecting", "resume"]
@@ -1603,18 +1583,18 @@ async def test_failsafe_disconnect() -> None:
     c = core()
     failsafe, seen = watch(c)
     feed(c)
-    c.link("disconnected", "client")
+    c.end("client")
     feed(c)
     assert seen == ["stop:disconnected"] and failsafe.state == "stopped" and failsafe.reason == "disconnected"
 
 
 async def test_failsafe_starts_stopped() -> None:
     c = core()
-    estop(c, True)
+    pause(c, True)
     failsafe, seen = watch(c)
-    assert failsafe.state == "stopped" and failsafe.reason == "estop"
+    assert failsafe.state == "stopped" and failsafe.reason == "paused"
     await asyncio.sleep(0)
-    assert seen == ["stop:estop"], "and says so to handlers added right after"
+    assert seen == ["stop:paused"], "and says so to handlers added right after"
     failsafe.close()
 
 
@@ -1632,20 +1612,14 @@ async def test_failsafe_validation_and_many() -> None:
         f.close()
 
 
-async def test_failsafe_follows_the_room() -> None:
+async def test_failsafe_follows_the_room(relay: FakeRelay) -> None:  # noqa: F811
     rtc = FakeRtc()
-    conn = await connect_livekit(rtc, grant_with(None, can=["data.publish"]))  # type: ignore[arg-type]
+    conn = await relay.join(rtc, grant_with(None, can=["data.publish"]))
     failsafe, seen = watch(conn, timeout_ms=0)
-    rtc.room.fire(
-        "data_received",
-        type("Packet", (), {"data": BYTES, "topic": "drive", "participant": FakeParticipant("pilot")})(),
-    )
-    rtc.room.fire("participant_disconnected", FakeParticipant("pilot"))
+    drive = {"t": "data", "topic": "drive", "from": "pilot", "text": "{}"}
+    await relay.last.push(drive, {"t": "left", "participant": participant("pilot")})
     assert seen == ["stop:sender_left"], "conn.failsafe follows the room"
-    rtc.room.fire(
-        "data_received",
-        type("Packet", (), {"data": BYTES, "topic": "drive", "participant": FakeParticipant("pilot")})(),
-    )
+    await relay.last.push(drive)
     rtc.room.fire("reconnecting")
     assert seen == ["stop:sender_left", "resume", "stop:reconnecting"]
     failsafe.close()

@@ -1,4 +1,4 @@
-"""What a live connection to a room hands your app, and the transport registry."""
+"""What a live connection to a room hands your app."""
 
 from __future__ import annotations
 
@@ -10,25 +10,30 @@ from typing import (
     AsyncIterator,
     Awaitable,
     Callable,
-    Dict,
     List,
     Optional,
-    Sequence,
-    Tuple,
     Union,
 )
 
 from typing_extensions import Literal, Protocol
 
+from ._errors import DroidHubError
+
 if TYPE_CHECKING:
-    from .types import Capability, ConnectionGrant, EstopState, GrantMedia
+    from .types import Capability
 
 ConnectionState = Literal["connected", "reconnecting", "disconnected"]
 """The connection's link to the room."""
 
-FailsafeReason = Literal["timeout", "sender_left", "estop", "reconnecting", "disconnected"]
+DisconnectReason = Literal["client", "superseded", "removed", "room_closed", "server_shutdown", "network"]
+"""Why a connection ended: this side left (``client``), the same identity
+connected again elsewhere (``superseded``), the API removed it or its key was
+revoked (``removed``), the room is gone (``room_closed``), or the link was lost
+for good (``network``, ``server_shutdown``)."""
+
+FailsafeReason = Literal["timeout", "sender_left", "paused", "reconnecting", "disconnected"]
 """Why a device should stop: no input for ``timeout_ms``, the connection that was
-sending it left, the room's e-stop, or this connection's link dropping or ending."""
+sending it left, the room being paused, or this connection's link dropping or ending."""
 
 FailsafeState = Literal["idle", "active", "stopped"]
 """"idle" until the first input, "active" while input arrives, "stopped" from a stop until input comes back."""
@@ -56,8 +61,7 @@ class DataMessage:
     topic: str
     from_: Optional[str]
     """Sender's identity (``from`` is a Python keyword). None when a server sent it
-    through the API (``room.data.send``), or when it can't be told: for what a
-    newcomer sends in its first moments, before the room has announced it."""
+    through the API (``room.data.send``)."""
     bytes: bytes
 
     def text(self) -> str:
@@ -65,6 +69,16 @@ class DataMessage:
 
     def json(self) -> Any:
         return _json.loads(self.bytes.decode("utf-8"))
+
+
+@dataclass
+class Refusal:
+    """A message you sent that wasn't carried."""
+
+    topic: str
+    error: DroidHubError
+    """Its ``code`` is ``rate_limited``, or what ``send()`` would say, when that
+    changed while the message was on its way."""
 
 
 @dataclass
@@ -199,10 +213,10 @@ class Failsafe(Protocol):
     def on(self, event: Literal["stop", "resume"], handler: Optional[Callable[..., Any]] = None) -> Any:
         """
         ``"stop"`` (handler gets the reason): stop the actuators. Fires once per
-        stop: on silence or the sender leaving while active, and on the e-stop or
-        the link dropping at any time. If the room is already e-stopped when the
-        failsafe is made, it fires right away. ``"resume"``: input arrived again
-        after a stop, with the link up and no e-stop.
+        stop: on silence or the sender leaving while active, and on the room being
+        paused or the link dropping at any time. If the room is already paused
+        when the failsafe is made, it fires right away. ``"resume"``: input
+        arrived again after a stop, with the link up and the room not paused.
         """
         ...
 
@@ -211,54 +225,8 @@ class Failsafe(Protocol):
         ...
 
 
-class RoomConnection(Protocol):
-    """A live connection to a room. ``LiveKitConnection`` is the implementation."""
-
-    @property
-    def room_id(self) -> str: ...
-
-    @property
-    def identity(self) -> str: ...
-
-    @property
-    def can(self) -> Tuple["Capability", ...]: ...
-
-    @property
-    def state(self) -> ConnectionState: ...
-
-    @property
-    def estop(self) -> Optional["EstopState"]: ...
-
-    @property
-    def media(self) -> Optional["GrantMedia"]: ...
-
-    def participants(self) -> List[Participant]: ...
-
-    def failsafe(self, *, topics: Optional[Sequence[str]] = None, timeout_ms: Optional[float] = None) -> Failsafe: ...
-
-    def on(self, event: str, handler: Optional[Callable[..., Any]] = None) -> Any: ...
-
-    async def disconnect(self) -> None: ...
-
-
-TransportAdapter = Callable[["ConnectionGrant"], Awaitable[Any]]
-"""Turns a grant into a live connection. One per transport kind (LiveKit today)."""
-
-_adapters: Dict[str, TransportAdapter] = {}
-
-
-def register_transport(kind: str, adapter: TransportAdapter) -> None:
-    _adapters[kind] = adapter
-
-
-def transport_for(kind: str) -> Optional[TransportAdapter]:
-    return _adapters.get(kind)
-
-
 def on_or_decorate(subscribe: Callable[[Callable[..., Any]], Off], handler: Optional[Callable[..., Any]]) -> Any:
     """``on(event, handler)`` returns the function that unsubscribes; ``@on(event)`` decorates."""
-
-    ...
     if handler is not None:
         return subscribe(handler)
 

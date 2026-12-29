@@ -8,21 +8,23 @@ pointer data, a robot sends its cameras and takes drive commands, a sensor rig
 sends telemetry.
 
 This is the Python twin of [`@droidhub/sdk`](https://github.com/droidhub-oss/sdk-js)
-0.9.0: the same API, call for call, in Python's naming. It's `asyncio`
-throughout and runs on Python 3.9 and later. The transport underneath is WebRTC
-(LiveKit) today; nothing about it leaks into your code.
+0.10.0: the same API, call for call, in Python's naming. It's `asyncio`
+throughout and runs on Python 3.9 and later. Data goes over a WebSocket; video
+and audio go over WebRTC (LiveKit) today, and nothing about either leaks into
+your code.
 
 The Python examples below are whole programs: paste one into a file and run it.
 They read their keys and ids from environment variables.
 
 ```sh
-pip install droidhub           # servers: rooms, keys, your organisation, webhooks
-pip install "droidhub[rtc]"    # apps that join rooms: devices, bots, recorders
+pip install droidhub           # servers, and apps that join rooms for data
+pip install "droidhub[rtc]"    # apps with video or audio: cameras, bots, recorders
 ```
 
 The `rtc` extra adds LiveKit's Python SDK, a native WebRTC library with wheels
-for Linux, macOS and Windows. A server that only manages rooms and mints keys
-doesn't need it. Joining a room without it fails with `missing_dependency`.
+for Linux, macOS and Windows. Without it, joining a room with video or audio
+fails with `missing_dependency`; joining for data alone
+(`can=["data.publish"]`) works.
 
 ## Keys
 
@@ -299,10 +301,10 @@ async def main():
             await asyncio.sleep(5)
             previous = identity
 
-        # Stop everything, whoever is driving.
-        await room.estop("Operator pressed stop")
-        input("E-stopped. Press Enter to clear it.")
-        await room.clear_estop()
+        # Nobody sends anything until it's resumed.
+        await room.pause("Maintenance")
+        input("Paused. Press Enter to resume.")
+        await room.resume()
 
 
 asyncio.run(main())
@@ -321,7 +323,7 @@ async def main():
     dh = DroidHub(os.environ["VIEWER_KEY"])
     async with await dh.room(os.environ["ROOM_ID"]).connect() as conn:
         conn.on("capabilities", lambda can: print("My turn" if "data.publish" in can else "Watching"))
-        conn.on("estop", lambda estop: print(f"Stopped: {estop['reason']}" if estop else "Running"))
+        conn.on("paused", lambda paused: print(f"Paused: {paused['reason']}" if paused else "Running"))
 
         left = asyncio.Event()
         conn.on("disconnected", lambda reason: left.set())
@@ -331,12 +333,16 @@ async def main():
 asyncio.run(main())
 ```
 
+Pausing holds back data, not video and audio, and every connection has it by
+the time the call returns. It works over the network: it isn't an emergency
+stop, which a machine needs on the machine itself.
+
 ## Stop when commands stop
 
 A device that moves should stop when its commands stop coming.
 `conn.failsafe()` says when: after `timeout_ms` without input (500 ms by
 default), when the connection sending the input leaves, when the room is
-e-stopped, and when the device's own link drops.
+paused, and when the device's own link drops.
 
 ```python
 import asyncio
@@ -351,7 +357,7 @@ async def main():
         failsafe = conn.failsafe(topics=["drive"], timeout_ms=500)
 
         @failsafe.on("stop")
-        def stop(reason):  # "timeout", "sender_left", "estop", "reconnecting", "disconnected"
+        def stop(reason):  # "timeout", "sender_left", "paused", "reconnecting", "disconnected"
             print("Stop the motors:", reason)
 
         failsafe.on("resume", lambda: print("Driving again"))
@@ -372,18 +378,19 @@ asyncio.run(main())
 - The timer starts with the first input. Drivers keep a device moving by
   sending at least every `timeout_ms`, repeating the last command when nothing
   changed: lossy messages (`reliable=False`) at 10 to 20 Hz suit it.
-- `stop` fires once per stop. Input that arrives with the link up and no
-  e-stop makes the failsafe `"active"` again and fires `resume`; reconnecting
-  or clearing the e-stop alone doesn't.
+- `stop` fires once per stop. Input that arrives with the link up and the room
+  not paused makes the failsafe `"active"` again and fires `resume`;
+  reconnecting or resuming the room alone doesn't.
 - Messages still reach your handlers while it's stopped. The `state` check
   above drops them.
-- `timeout_ms=0` keeps every reason but the timer. `close()` stops watching; a
-  disconnect closes it too.
+- A driver whose network dies is only missed after some seconds, so keep the
+  timer. `timeout_ms=0` keeps every reason but the timer.
+- `close()` stops watching; a disconnect closes it too.
 
 ## Request and response
 
 `rpc` calls a method on another connection and waits for its answer, over the
-room's data channel. Both sides need `data.publish`.
+room's data link. Both sides need `data.publish`.
 
 ```python
 import asyncio
@@ -404,7 +411,6 @@ async def main():
 
             # …and anywhere else in the room
             async with await room.connect(identity="operator", can=["data.publish"]) as operator:
-                await asyncio.sleep(3)  # until the room has announced the operator
                 answer = await operator.rpc.call("robot-1", "battery")
                 print(answer["percent"])
 
@@ -414,10 +420,7 @@ asyncio.run(main())
 
 A handler's raised `DroidHubError` reaches the caller with the same `code`
 (any other exception arrives as `rpc_error`). A call nobody answers fails with
-`rpc_timeout` (10 s by default; pass `timeout_ms=`). That includes a call made
-in the first seconds after joining: until the room has announced the caller,
-the other side can't tell who's calling and doesn't answer. Wait about 3
-seconds first, or catch `rpc_timeout` and call again.
+`rpc_timeout` (10 s by default; pass `timeout_ms=`).
 
 Payloads and answers are JSON, up to 15 KiB each with their envelope; a larger
 one fails with `payload_too_large`. Calls between Python and JavaScript
@@ -567,14 +570,14 @@ do: `{"kind": "api", "scopes", ...}` or `{"kind": "stream", "roomId",
 | `dh.room(id).settings.update(patch)` | `rooms:write` | `{"settings", "overrides"}` |
 | `dh.room(id).keys.create(can=, identity=, label=, expires_in=)` | `keys:write` | `{"key", "streamKey"}` |
 | `dh.room(id).keys.list()` | `keys:read` | `list[StreamKey]` |
-| `dh.room(id).connect(identity=, can=, video=, name=)` | `rooms:connect`, or a stream key for that room | `LiveKitConnection` |
+| `dh.room(id).connect(identity=, can=, video=, name=)` | `rooms:connect`, or a stream key for that room | `RoomConnection` |
 | `dh.room(id).grant(...)` | same as `connect` | the grant, without joining |
 | `dh.room(id).sessions()` | `rooms:read`, or a stream key for that room | `list[RoomSession]`, newest first |
 | `dh.room(id).participants.list()` / `.get(identity)` | `rooms:read`, or a stream key for that room | `list[RoomParticipant]` / `RoomParticipant \| None` |
 | `dh.room(id).participants.update(identity, can=)` | `rooms:write`, plus `rooms:connect` to add a capability | `RoomParticipant` |
 | `dh.room(id).participants.remove(identity)` | `rooms:write` | |
 | `dh.room(id).data.send(topic, payload, to=, reliable=)` | `rooms:connect` | `{"sent"}` |
-| `dh.room(id).estop(reason=None)` / `.clear_estop()` | `rooms:write` or `controller:write` | `EstopState` / |
+| `dh.room(id).pause(reason=None)` / `.resume()` | `rooms:write` or `controller:write` | `PauseState` / |
 | `dh.keys.get(key_id)` | `keys:read` | `StreamKey` |
 | `dh.keys.revoke(key_id)` | `keys:write` | `{"key", "disconnected"}` |
 | `dh.events.list(room_id=, type=, before=, limit=)` | `rooms:read` | `{"events", "next"}` |
@@ -590,17 +593,20 @@ video and audio and sends data unless you pass `can`: add `"video.publish"` or
 `"audio.publish"` to publish. `video` names the video stream (default
 `"main"`). A stream key connects as its fixed identity (another one fails with
 `identity_fixed`), or as a made-up guest identity when it has none; it can't
-choose one (`identity_not_allowed`). While a room is e-stopped, connections
-can't send data until the e-stop is cleared.
+choose one (`identity_not_allowed`). While a room is paused, connections can't
+send data until it's resumed. A connection that asks for data alone
+(`can=["data.publish"]`) opens no WebRTC at all.
 
 `participants.update` changes what a live connection may do without it
 reconnecting: receiving, `audio.publish` (to mute someone) and `data.publish`
-turn on or off at once. `video.publish` stays as the connection was granted
-(`publish_fixed`), and only connections made through API v2 can change
+turn on or off at once (`can=[]` leaves it only listening to data).
+`video.publish` stays as the connection was granted (`publish_fixed`), a
+connection that joined for data alone can't be given video or audio
+(`media_fixed`), and only connections made through API v2 can change
 (`not_updatable`). `remove` disconnects someone; revoke their key to keep them
 out. `data.send` sends from your server without joining: receivers get
 `from_` None, it carries up to 15 KiB (`payload_too_large`), it's refused while
-the room is e-stopped (`estopped`), and `sent` is False when the room isn't open.
+the room is paused (`room_paused`), and `sent` is False when the room isn't open.
 
 ### Your organisation
 
@@ -629,7 +635,7 @@ events; leaving `events` out leaves them as they are.
 
 ### The connection
 
-`connect()` returns a `LiveKitConnection`. Use it as `async with await
+`connect()` returns a `RoomConnection`. Use it as `async with await
 room.connect(...) as conn:` to disconnect on the way out.
 
 | Member | |
@@ -639,30 +645,25 @@ room.connect(...) as conn:` to disconnect on the way out.
 | `media` | The room's settings for publishing, or None from a server that doesn't send them. |
 | `video.on("stream" \| "ended", handler)`, `video.streams()` | Other connections' video: `async for frame in video.frames()` gives RGBA frames. It goes quiet when the camera stops, without ending: `"ended"` says so. Needs `video.receive`. |
 | `audio.on("stream" \| "ended", handler)`, `audio.streams()` | Other connections' sound: `async for frame in sound.frames(sample_rate=, channels=)`. Needs `audio.receive`. |
-| `data.send(topic, payload, reliable=, to=)` | `payload` is str or bytes, up to 15 KiB; a topic is 1 to 128 characters. Reliable messages arrive in order; lossy ones are faster and may drop. Needs `data.publish`; fails with `estopped` while the room is e-stopped. |
+| `data.send(topic, payload, reliable=, to=)` | `payload` is str or bytes, up to 15 KiB; a topic is 1 to 128 characters. Every message arrives, in order. With `reliable=False`, a link that falls behind keeps only the newest message on each topic: for stick positions and telemetry. Needs `data.publish`; fails with `room_paused` while the room is paused and `not_connected` while the link is down. |
+| `on("refused", handler)` | A message you sent wasn't carried: `refusal.topic`, `refusal.error`, usually `rate_limited` (over 1,000 messages or 4 MiB a second). |
 | `data.on(topic \| "*", handler)` | `message.topic`, `.from_`, `.bytes`, `.text()`, `.json()`. |
 | `rpc.handle(method, handler)`, `rpc.call(identity, method, payload=None, timeout_ms=)` | Request and response with another connection. |
 | `participants()`, `on("participant.joined" \| "participant.left" \| "participant.updated", handler)` | Who else is in the room, and what they may do. |
 | `can`, `on("capabilities", handler)` | What this connection may do now; follows `participants.update`. |
-| `estop`, `on("estop", handler)` | The room's e-stop while latched, None once cleared. |
-| `state`, `on("reconnecting" \| "reconnected" \| "disconnected", handler)` | `"connected"`, `"reconnecting"` or `"disconnected"`. The `"disconnected"` handler gets a reason, as text for your logs: don't compare it with fixed values. |
+| `paused`, `on("paused", handler)` | Since when and why the room is paused, None when it isn't. |
+| `state`, `on("reconnecting" \| "reconnected" \| "disconnected", handler)` | `"connected"`, `"reconnecting"` or `"disconnected"`. A dropped link comes back by itself for up to a minute. `"disconnected"` says why: `client`, `superseded` (the same identity connected elsewhere), `removed`, `room_closed`, `server_shutdown` or `network`. |
 | `failsafe(topics=, timeout_ms=)` | For devices: `state` (`"idle"`, `"active"` or `"stopped"`), `reason`, `on("stop", handler)`, `on("resume", handler)`, `close()`. |
 | `disconnect()` | |
 
 Every `on(...)` returns a function that unsubscribes, and also works as a
-decorator (`@conn.on("estop")`). Handlers can be plain functions or `async def`
+decorator (`@conn.on("paused")`). Handlers can be plain functions or `async def`
 functions; async ones run as tasks on the event loop. `rpc.handle` decorates
 the same way.
 
-A message sent in a newcomer's first moments (about 3 seconds, before the room
-has announced it) can arrive with `from_` None. Everything is delivered; only
-the sender can be unknown that early. Messages your server sends with
-`dh.room(id).data.send` always arrive with `from_` None. Topics starting with
-`dh.` are the SDK's own.
-
-While the connection is `"reconnecting"`, a send waits for the link to come
-back, and fails with `send_failed` if it doesn't. A loop that can't wait checks
-`conn.state` first.
+Messages your server sends with `dh.room(id).data.send` arrive with `from_`
+None; every other one names its sender. Topics starting with `dh.` are the
+SDK's own.
 
 ### Errors
 
@@ -685,10 +686,12 @@ The API may add codes: handle the ones you need and treat the rest as a failure.
 | `key_expiring` | 403 | The API key expires within a day, so it can't create API keys |
 | `invalid_request` | 400 | The message says which field. Status 0 when the SDK refused it |
 | `not_found` | 404 | |
-| `not_connected` | 404 | Nobody with that identity is connected. Status 0: this connection has ended |
+| `not_connected` | 404 | Nobody with that identity is connected. Status 0: this connection has ended, or its link is down and being restored |
 | `payload_too_large` | 413 | A data message over 15 KiB |
 | `rate_limited` | 429 | Retried for you; `retry_after` says how long |
-| `estopped` | 409 | The room is e-stopped |
+| `room_paused` | 409 | The room is paused |
+| `pause_unconfirmed` | 503 | Pausing or resuming didn't reach every connection yet: call it again |
+| `sdk_outdated` | 426 | This version of the SDK can't send data any more: update it |
 | `room_full` | 409 | The room has all the connections `room.maxConnections` allows |
 | `too_many_rooms`, `too_many_connections` | 409 | The organisation's limits on `connect()` |
 | `too_many_video_streams` | 409 | A room takes up to 8 video streams |
@@ -697,8 +700,10 @@ The API may add codes: handle the ones you need and treat the rest as a failure.
 | `usage_limit_reached`, `spend_cap_reached` | 402 | The organisation used this month's included minutes, or reached its spend cap |
 | `card_required` | 402 | Keeping recordings (`hls.keep`) needs a card on file |
 | `recording_in_progress` | 409 | The recording is still being written |
-| `settings_unavailable`, `safety_unavailable` | 503 | Settings, or the e-stop, can't be read or changed right now |
+| `settings_unavailable` | 503 | Settings can't be changed right now |
+| `unavailable` | 503 | The room's connections can't be reached right now |
 | `publish_fixed` | 409 | `video.publish` can't change on a live connection |
+| `media_fixed` | 409 | The connection joined for data alone: it can't be given video or audio |
 | `not_updatable` | 409 | Only connections made through API v2 can be changed |
 | `slug_taken` | 409 | Another organisation has that slug |
 | `already_member`, `already_invited` | 409 | That person is in the organisation, or has an invitation waiting |
@@ -710,17 +715,17 @@ The API may add codes: handle the ones you need and treat the rest as a failure.
 | `invalid_signature` | 401 | A webhook that doesn't match its secret |
 | `invalid_key` | 0 | The key isn't a DroidHub key |
 | `network_error` | 0 | The request never got an answer |
-| `missing_dependency` | 0 | Joining a room without the extra: `pip install "droidhub[rtc]"` |
+| `missing_dependency` | 0 | Video or audio without the extra: `pip install "droidhub[rtc]"` |
 | `unsupported`, `unsupported_transport` | 0 | Not in Python, or the server wants a newer SDK |
 | `connect_failed` | 0 | The room couldn't be joined |
-| `publish_failed`, `send_failed` | 0 | The media connection refused it, as it does in the moments before `"disconnected"` fires |
+| `publish_failed` | 0 | The media connection refused it, as it does in the moments before `"disconnected"` fires |
 | `rpc_timeout`, `rpc_unknown_method` | 0 | An RPC call nobody answered, or nobody handles |
 | `rpc_error` | 0 | The other side's handler failed without a code |
 
 ### Logging
 
 The SDK logs to the `droidhub` logger: a handler of yours that fails, or a room
-it couldn't leave cleanly.
+it couldn't leave cleanly. The WebSocket library logs to `websockets`.
 LiveKit logs to `livekit`; the SDK drops libwebrtc's own notes below errors (a
 few hundred lines per join). Set `DROIDHUB_RTC_LOG_LEVEL=debug` to see
 everything.
@@ -731,7 +736,6 @@ everything.
 |---|---|
 | `new DroidHub({ key, baseUrl, fetch, maxRetries })` | `DroidHub(key, base_url=, http_client=, max_retries=)` |
 | `dh.room.create({ name })` | `await dh.room.create(name=...)` |
-| `room.clearEstop()` | `room.clear_estop()` |
 | `keys.create({ expiresIn: "1h" })` | `keys.create(expires_in="1h")` |
 | `org.keys.roll(id, { expireOldIn })` | `org.keys.roll(id, expire_old_in=)` |
 | `org.usage({ from, to })` | `org.usage(from_=, to=)` |
@@ -767,7 +771,7 @@ ruff check && mypy && pyright
 The live tests run against a real DroidHub, with an API key from a test
 organisation: they create and delete rooms, stream keys, API keys, webhooks
 and an invitation, change the organisation's settings and put them back, and
-latch and clear an e-stop. The key needs every scope.
+pause and resume a room. The key needs every scope.
 
 ```sh
 export DROIDHUB_URL=https://platform.droidhub.cloud

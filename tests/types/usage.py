@@ -35,8 +35,9 @@ async def server() -> None:
         if participant is not None:
             print(participant["identity"], participant["can"])
         await handle.participants.update("cam", can=["video.receive"])
-        state = await handle.estop("drill")
+        state = await handle.pause("drill")
         print(state["at"], state["reason"])
+        await handle.resume()
         view = await handle.settings.update({"hls": {"keep": True}})
         keep: Optional[bool] = view["settings"].get("hls", {}).get("keep")
         print(keep)
@@ -71,7 +72,7 @@ def webhook(body: bytes, signature: Optional[str], secret: str) -> None:
 async def device() -> None:
     dh = DroidHub("dh_sk_x")
     conn = await dh.room("room").connect()
-    print(conn.room_id, conn.identity, conn.state, conn.estop, conn.media)
+    print(conn.room_id, conn.identity, conn.state, conn.paused, conn.media)
     caps: tuple[Capability, ...] = conn.can
     print(caps)
     video = await conn.video.publish(FrameSource(640, 360), resolution="720p", codec="h264")

@@ -16,13 +16,13 @@ DEFAULT_TIMEOUT_MS = 500.0
 
 
 class FailsafeSource(Protocol):
-    """What a failsafe watches: the connection's link, its e-stop, its events and its incoming data."""
+    """What a failsafe watches: the connection's link, the room's pause, its events and its incoming data."""
 
     @property
     def state(self) -> str: ...
 
     @property
-    def estop(self) -> Any: ...
+    def paused(self) -> Any: ...
 
     @property
     def events(self) -> Hub[Any]: ...
@@ -44,8 +44,8 @@ class DeviceFailsafe:
     """
     Says when a device should stop moving. Input (data on the watched topics)
     makes it active; it stops once per stop, for the first of: no input for
-    timeout_ms, the sender leaving, the e-stop, the link dropping. Input that
-    arrives while connected and not e-stopped makes it active again.
+    timeout_ms, the sender leaving, the room being paused, the link dropping.
+    Input that arrives while connected and not paused makes it active again.
     """
 
     def __init__(
@@ -82,9 +82,9 @@ class DeviceFailsafe:
             if self._topics is None or message.topic in self._topics:
                 self._input(message.from_)
 
-        def on_estop(estop: Any) -> None:
-            if estop:
-                self._stop("estop")
+        def on_paused(paused: Any) -> None:
+            if paused:
+                self._stop("paused")
 
         def on_disconnected(_reason: Any = None) -> None:
             self._stop("disconnected")
@@ -97,7 +97,7 @@ class DeviceFailsafe:
         events = source.events
         self._offs: List[Callable[[], None]] = [
             source.watch_input(on_input),
-            events.on("estop", on_estop),
+            events.on("paused", on_paused),
             events.on("reconnecting", lambda *_: self._stop("reconnecting")),
             events.on("disconnected", on_disconnected),
             events.on("participant.left", on_left),
@@ -109,8 +109,8 @@ class DeviceFailsafe:
             if source.state == "disconnected"
             else "reconnecting"
             if source.state == "reconnecting"
-            else "estop"
-            if source.estop
+            else "paused"
+            if source.paused
             else None
         )
         if initial:
@@ -153,8 +153,8 @@ class DeviceFailsafe:
     def _input(self, sender: Optional[str]) -> None:
         if self._closed:
             return
-        # Nothing moves while the link is down or the room is e-stopped, whatever arrives.
-        if self._source.state != "connected" or self._source.estop:
+        # Nothing moves while the link is down or the room is paused, whatever arrives.
+        if self._source.state != "connected" or self._source.paused:
             return
         self._sender = sender
         self._clear_timer()
@@ -171,7 +171,7 @@ class DeviceFailsafe:
     def _stop(self, reason: FailsafeReason) -> None:
         if self._closed or self.state == "stopped":
             return
-        # Silence and a sender leaving only matter once input has started; the e-stop and the link always do.
+        # Silence and a sender leaving only matter once input has started; the pause and the link always do.
         if reason in ("timeout", "sender_left") and self.state != "active":
             return
         self._clear_timer()

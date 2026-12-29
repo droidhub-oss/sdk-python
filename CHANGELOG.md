@@ -7,6 +7,53 @@ minor version can change the API. Versions match the JavaScript SDK
 
 ## [Unreleased]
 
+## [0.10.0] - Unreleased
+
+Data now goes over DroidHub's own WebSocket instead of WebRTC. **Versions
+before this one can't send data once the server moves**: they are refused with
+`sdk_outdated`.
+
+### Changed
+
+- Messages, RPC, who's in the room, permissions and pausing travel over a
+  WebSocket. WebRTC carries video and audio only, and a connection without
+  either opens none.
+- `pip install droidhub` alone joins rooms for data. The `rtc` extra is needed
+  for video and audio.
+- The room's e-stop is now a pause: `room.pause()` and `room.resume()` replace
+  `estop()` and `clear_estop()`; `conn.paused` and `on("paused")` replace
+  `conn.estop` and `on("estop")`; `room["paused"]` replaces `room["estop"]`;
+  the type is `PauseState`; the error is `room_paused`; the failsafe's reason
+  is `"paused"`. Stopping a machine in an emergency belongs on the machine.
+- A dropped data link comes back by itself for up to a minute. While it's down
+  `send()` fails with `not_connected` at once, instead of waiting.
+- `reliable=False` keeps only the newest message on each topic while a link is
+  behind, instead of dropping messages at random.
+- Every message names its sender from the first one: a newcomer's no longer
+  arrive with `from_` None, and its RPC calls are answered straight away.
+- Messages that arrive before `connect()` returns reach handlers added right
+  after it.
+- `"disconnected"` gives one of `client`, `superseded`, `removed`,
+  `room_closed`, `server_shutdown` or `network`, no longer LiveKit's own name.
+- `connect()` returns a `RoomConnection`, which was `LiveKitConnection`.
+- A grant's `transport` is None for a connection with no video or audio, and
+  its `data` says where its data goes.
+- `data.send(to="bob")` fails with `invalid_request`; it was read as a list of
+  letters.
+- `websockets` is a new dependency.
+
+### Added
+
+- `on("refused")`: a message you sent wasn't carried, and why.
+- `media` on `RoomParticipant`: whether a connection has video and audio, or
+  joined for data alone.
+- Error codes `room_paused`, `media_fixed`, `pause_unconfirmed`, `unavailable`
+  and `sdk_outdated`; events `stream.paused` and `stream.resumed`.
+
+### Removed
+
+- The `send_failed` error: LiveKit no longer carries messages.
+
 ## [0.9.1] - 2026-12-29
 
 ### Changed

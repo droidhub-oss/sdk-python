@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "droidhub"
-version = "0.9.1"
+version = "0.10.0"
 description = "Connect any app to a DroidHub room: send and receive video, audio and real-time data, call methods across the room, and manage rooms, connections, keys and orgs."
 readme = "README.md"
 license = "MIT"
@@ -26,10 +26,11 @@ classifiers = [
 dependencies = [
   "httpx>=0.25",
   "typing_extensions>=4.7",
+  "websockets>=13",
 ]
 
 [project.optional-dependencies]
-# Joining rooms (video, audio, data, RPC) needs LiveKit's Python SDK.
+# Video and audio need LiveKit's Python SDK. Data doesn't.
 rtc = ["livekit>=1.0.12,<2"]
 
 [project.urls]
