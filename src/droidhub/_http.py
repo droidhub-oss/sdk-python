@@ -19,6 +19,13 @@ MAX_RETRY_WAIT_S = 30.0
 DEFAULT_TIMEOUT_S = 60.0
 
 
+def sdk_header() -> str:
+    """VER-2: which SDK and version is calling, for the API and the data service."""
+    from . import __version__  # here, not at the top: the package imports this module first
+
+    return f"python/{__version__}"
+
+
 def check_timeout(timeout: Optional[float]) -> Optional[float]:
     """The per-request time limit in seconds, or None for none (``timeout`` None or 0)."""
     if timeout is None:
@@ -39,14 +46,11 @@ class Http:
         http_client: Optional[httpx.AsyncClient] = None,
         timeout: Optional[float] = DEFAULT_TIMEOUT_S,
     ) -> None:
-        from . import __version__  # here, not at the top: the package imports this module first
-
         self.key = key
         self.base_url = base_url
         self.max_retries = max_retries
         self.timeout = check_timeout(timeout)
-        # VER-2: the API sees which SDK and version called.
-        self.sdk = f"python/{__version__}"
+        self.sdk = sdk_header()
         self._given = http_client
         self._owned: Optional[httpx.AsyncClient] = None
         self._owned_loop: Optional[asyncio.AbstractEventLoop] = None

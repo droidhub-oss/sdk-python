@@ -22,12 +22,11 @@ from typing import (
 
 import httpx
 
-from ._connection import transport_for
 from ._errors import DroidHubError
 from ._http import Http, query, seg, to_base64, to_seconds
+from ._room import RoomConnection, join_room
 
 if TYPE_CHECKING:
-    from ._livekit import LiveKitConnection
     from .types import (
         ApiKey,
         ApiUsage,
@@ -40,13 +39,13 @@ if TYPE_CHECKING:
         CreatedStreamKey,
         DataSendResult,
         DroidHubWebhookEvent,
-        EstopState,
         EventPage,
         HlsMode,
         Invitation,
         Member,
         Org,
         OrgSettings,
+        PauseState,
         PlatformEvent,
         RevokedStreamKey,
         RolledApiKey,
@@ -177,8 +176,9 @@ class _RoomParticipants:
         """
         Change what a live connection may do, without it reconnecting: turn its
         receiving, audio.publish (to mute it) and data.publish on or off.
-        video.publish stays as it connected. Works on connections made through
-        API v2.
+        video.publish stays as it connected, and a connection that joined for
+        data alone can't be given video or audio. Works on connections made
+        through API v2.
         """
         result = await self._http.request("PATCH", self._one(identity), {"can": list(can)})
         return cast("RoomParticipant", result["participant"])
@@ -239,18 +239,19 @@ class RoomHandle:
     async def delete(self) -> None:
         await self._http.request("DELETE", self._path)
 
-    async def estop(self, reason: Optional[str] = None) -> EstopState:
+    async def pause(self, reason: Optional[str] = None) -> PauseState:
         """
-        Latch the e-stop: nobody in the room can send data until it's cleared,
-        including connections that join meanwhile. Calling it again keeps the
-        first time and reason.
+        Pause the room: nobody in it can send data until it's resumed,
+        including connections that join meanwhile. Video and audio carry on.
+        Every connection has it by the time this returns. Pausing again keeps
+        the first time and reason.
         """
-        result = await self._http.request("POST", f"{self._path}/estop", None if reason is None else {"reason": reason})
-        return cast("EstopState", result["estop"])
+        result = await self._http.request("POST", f"{self._path}/pause", None if reason is None else {"reason": reason})
+        return cast("PauseState", result["paused"])
 
-    async def clear_estop(self) -> None:
-        """Clear the e-stop: every connection gets back the data permission it was granted."""
-        await self._http.request("DELETE", f"{self._path}/estop")
+    async def resume(self) -> None:
+        """Resume a paused room: every connection gets back the data permission it was granted."""
+        await self._http.request("DELETE", f"{self._path}/pause")
 
     async def sessions(self) -> List[RoomSession]:
         """The room's live periods, newest first."""
@@ -275,7 +276,7 @@ class RoomHandle:
         can: Optional[Sequence[Capability]] = None,
         video: Optional[str] = None,
         name: Optional[str] = None,
-    ) -> LiveKitConnection:
+    ) -> RoomConnection:
         """
         Join the room. ``identity`` is required with an API key; a stream key
         connects as its fixed identity (a different one fails with
@@ -285,15 +286,7 @@ class RoomHandle:
         and to everything a stream key allows. ``video`` names this connection's
         video ("main" by default); ``name`` is what others see.
         """
-        granted = await self.grant(identity=identity, can=can, video=video, name=name)
-        kind = granted["transport"]["kind"]
-        adapter = transport_for(kind)
-        if adapter is None:
-            raise DroidHubError(
-                "unsupported_transport",
-                f'This version of droidhub can\'t connect over "{kind}". Update it: pip install -U "droidhub[rtc]"',
-            )
-        return cast("LiveKitConnection", await adapter(granted))
+        return await join_room(await self.grant(identity=identity, can=can, video=video, name=name))
 
 
 class Rooms:

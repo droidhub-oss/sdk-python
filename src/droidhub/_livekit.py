@@ -1,8 +1,8 @@
 """
-LiveKit (WebRTC) from Python, through LiveKit's Python SDK (the ``livekit``
-package, installed by ``pip install "droidhub[rtc]"``). Its native library
-loads when the first connection is made, so an app that only manages rooms
-never needs it.
+Video and audio over LiveKit (WebRTC) from Python, through LiveKit's Python SDK
+(the ``livekit`` package, installed by ``pip install "droidhub[rtc]"``). Its
+native library loads with the first connection that has media, so an app that
+only manages rooms or sends data never needs it.
 """
 
 from __future__ import annotations
@@ -16,45 +16,26 @@ from typing import (
     Any,
     AsyncIterator,
     Awaitable,
-    Callable,
     Dict,
     Iterator,
     List,
     Mapping,
-    Optional,
-    Sequence,
     Tuple,
     TypeVar,
-    Union,
-    overload,
 )
 
-from ._connection import (
-    AudioFormat,
-    AudioFrame,
-    ConnectionState,
-    FrameSource,
-    Off,
-    Participant,
-    RpcHandler,
-    VideoFrame,
-    on_or_decorate,
-    register_transport,
-)
-from ._core import ConnectionCore, MediaPermission, data_message, participant_from, require_capability
+from ._connection import AudioFormat, AudioFrame, LocalAudio, LocalVideo, RemoteAudio, RemoteVideo, VideoFrame
+from ._core import ConnectionCore, granted_can, media_end_reason, require_capability, video_name_from
 from ._errors import DroidHubError
-from ._failsafe import DeviceFailsafe
 from ._hub import logger
 from ._media import AudioPlan, VideoPlan, _round, audio_plan, video_plan
 
 if TYPE_CHECKING:
-    from .types import Capability, ConnectionGrant, EstopState, GrantMedia
+    from .types import ConnectionGrant
 
-_F = TypeVar("_F", bound=Callable[..., Any])
-_H = TypeVar("_H", bound=RpcHandler)
 _T = TypeVar("_T")
 
-__all__ = ["LiveKitConnection", "audio_publish_options", "connect_livekit", "video_publish_options"]
+__all__ = ["LiveKitMedia", "audio_publish_options", "join_livekit", "join_media", "video_publish_options"]
 
 
 def _load_livekit() -> Any:
@@ -64,7 +45,8 @@ def _load_livekit() -> Any:
         missing = getattr(err, "name", None) in ("livekit", "livekit.rtc") or "livekit" in str(err)
         raise DroidHubError(
             "missing_dependency",
-            'Joining a room needs LiveKit\'s Python SDK: pip install "droidhub[rtc]"'
+            'Video and audio need LiveKit\'s Python SDK: pip install "droidhub[rtc]". '
+            'Data alone doesn\'t: connect with can=["data.publish"].'
             if missing
             else f"LiveKit's Python SDK didn't load on this platform: {err}",
         ) from err
@@ -103,34 +85,30 @@ def _quiet_livekit() -> None:
         lk_logger.addFilter(_QUIET)
 
 
-async def _adapter(grant: ConnectionGrant) -> LiveKitConnection:
-    return await connect_livekit(_load_livekit(), grant)
+async def join_livekit(grant: ConnectionGrant, core: ConnectionCore) -> LiveKitMedia:
+    """Join a room's media over LiveKit."""
+    return await join_media(_load_livekit(), grant, core)
 
 
-register_transport("livekit", _adapter)
-
-
-async def connect_livekit(rtc: Any, grant: ConnectionGrant) -> LiveKitConnection:
-    """Join a room with this ``livekit.rtc`` module (the tests hand in a stand-in)."""
+async def join_media(rtc: Any, grant: ConnectionGrant, core: ConnectionCore) -> LiveKitMedia:
+    """Join a room's media with this ``livekit.rtc`` module (the tests hand in a stand-in)."""
+    transport = grant["transport"]
+    assert transport is not None
     room: Any = None
     try:
         room = rtc.Room()
         # Listen before joining: tracks already in the room are subscribed as the
         # join completes, and their events would be missed otherwise.
-        connection = LiveKitConnection(rtc, room, grant)
-        # The connection subscribes to each kind it may receive (_subscriptions()),
+        session = LiveKitMedia(rtc, room, grant, core)
+        # The session subscribes to each kind it may receive (_subscriptions()),
         # and follows its capabilities when they change.
-        await room.connect(
-            grant["transport"]["url"],
-            grant["transport"]["token"],
-            rtc.RoomOptions(auto_subscribe=False, dynacast=False),
-        )
-        connection._joined()
+        await room.connect(transport["url"], transport["token"], rtc.RoomOptions(auto_subscribe=False, dynacast=False))
+        session._joined()
     except Exception as err:
         if room is not None:
             await _leave(room)  # it may have joined before something failed
-        raise DroidHubError("connect_failed", f"Couldn't join the room: {_reason_of(err)}") from err
-    return connection
+        raise DroidHubError("connect_failed", f"Couldn't join the room's video and audio: {_reason_of(err)}") from err
+    return session
 
 
 async def _leave(room: Any) -> None:
@@ -160,9 +138,9 @@ def _check_size(width: float, height: float) -> None:
 
 
 class _LocalVideo:
-    def __init__(self, rtc: Any, conn: LiveKitConnection, name: str, source: Any, publication: Any) -> None:
+    def __init__(self, rtc: Any, session: LiveKitMedia, name: str, source: Any, publication: Any) -> None:
         self._rtc = rtc
-        self._conn = conn
+        self._session = session
         self._source = source
         self._publication = publication
         self.name = name
@@ -186,13 +164,13 @@ class _LocalVideo:
 
     async def stop(self) -> None:
         """Unpublish. Does nothing once it's stopped or the connection has ended."""
-        await self._conn._unpublish(self._publication, "video")
+        await self._session._unpublish(self._publication, "video")
 
 
 class _LocalAudio:
-    def __init__(self, rtc: Any, conn: LiveKitConnection, fmt: AudioFormat, source: Any, publication: Any) -> None:
+    def __init__(self, rtc: Any, session: LiveKitMedia, fmt: AudioFormat, source: Any, publication: Any) -> None:
         self._rtc = rtc
-        self._conn = conn
+        self._session = session
         self._format = fmt
         self._source = source
         self._publication = publication
@@ -239,7 +217,7 @@ class _LocalAudio:
         """Unpublish. Does nothing once it's stopped or the connection has ended."""
         self._stopped = True
         try:
-            await self._conn._unpublish(self._publication, "sound")
+            await self._session._unpublish(self._publication, "sound")
         finally:
             try:
                 await self._source.aclose()
@@ -248,9 +226,9 @@ class _LocalAudio:
 
 
 class _RemoteVideo:
-    def __init__(self, rtc: Any, conn: LiveKitConnection, track: Any, sender: str, name: str) -> None:
+    def __init__(self, rtc: Any, session: LiveKitMedia, track: Any, sender: str, name: str) -> None:
         self._rtc = rtc
-        self._conn = conn
+        self._session = session
         self._track = track
         self.from_ = sender
         """Identity of the connection publishing it."""
@@ -266,13 +244,13 @@ class _RemoteVideo:
         no more frames come. ``conn.video.on("ended", ...)`` says so.
         """
         rtc = self._rtc
-        with self._conn._livekit_errors("invalid_request", "Couldn't read this video"):
+        with self._session._livekit_errors("invalid_request", "Couldn't read this video"):
             stream = rtc.VideoStream(self._track, format=rtc.VideoBufferType.RGBA)
         try:
             async for event in stream:
                 frame = event.frame
                 if frame.type != rtc.VideoBufferType.RGBA:
-                    with self._conn._livekit_errors("invalid_request", "Couldn't read this video"):
+                    with self._session._livekit_errors("invalid_request", "Couldn't read this video"):
                         frame = frame.convert(rtc.VideoBufferType.RGBA)
                 yield VideoFrame(width=frame.width, height=frame.height, data=frame.data, format="rgba")
         finally:
@@ -286,9 +264,9 @@ class _RemoteVideo:
 
 
 class _RemoteAudio:
-    def __init__(self, rtc: Any, conn: LiveKitConnection, track: Any, sender: str) -> None:
+    def __init__(self, rtc: Any, session: LiveKitMedia, track: Any, sender: str) -> None:
         self._rtc = rtc
-        self._conn = conn
+        self._session = session
         self._track = track
         self.from_ = sender
         """Identity of the connection publishing it."""
@@ -299,7 +277,7 @@ class _RemoteAudio:
     async def frames(self, sample_rate: int = 48000, channels: int = 1) -> AsyncIterator[AudioFrame]:
         """The sound as it arrives, as 16-bit PCM. Default: 48000 Hz, mono. Stopping the
         loop early closes the native stream."""
-        with self._conn._livekit_errors("invalid_request", "Couldn't read this sound"):
+        with self._session._livekit_errors("invalid_request", "Couldn't read this sound"):
             stream = self._rtc.AudioStream(self._track, sample_rate=sample_rate, num_channels=channels)
         try:
             async for event in stream:
@@ -315,229 +293,44 @@ class _RemoteAudio:
         raise DroidHubError("unsupported", "attach() plays sound in a browser; in Python, read frames().")
 
 
-# --------------------------------------------------------------- namespaces
+# ------------------------------------------------------------------ session
 
 
-class _Video:
-    def __init__(self, conn: LiveKitConnection) -> None:
-        self._conn = conn
-
-    async def publish(
-        self,
-        source: Union[FrameSource, Mapping[str, int], Any],
-        *,
-        resolution: Optional[str] = None,
-        framerate: Optional[float] = None,
-        max_bitrate_kbps: Optional[float] = None,
-        codec: Optional[str] = None,
-        simulcast: Optional[bool] = None,
-        priority: Optional[str] = None,
-    ) -> _LocalVideo:
-        """
-        Publish this connection's video: say how big its frames are
-        (``FrameSource(width, height)``), then ``push_frame()`` each one.
-        Needs video.publish. Publishes the way the room's settings say
-        (``conn.media``); the options override them for this publish.
-        """
-        return await self._conn._publish_video(
-            source,
-            resolution=resolution,
-            framerate=framerate,
-            max_bitrate_kbps=max_bitrate_kbps,
-            codec=codec,
-            simulcast=simulcast,
-            priority=priority,
-        )
-
-    def streams(self) -> List[_RemoteVideo]:
-        """Video received so far that's still being published. Needs video.receive."""
-        return list(self._conn._remote.values())
-
-    @overload
-    def on(self, event: str, handler: None = None) -> Callable[[_F], _F]: ...
-    @overload
-    def on(self, event: str, handler: Callable[..., Any]) -> Off: ...
-    def on(self, event: str, handler: Optional[Callable[..., Any]] = None) -> Any:
-        """``"stream"``: someone's video arrived; ``"ended"``: it stopped."""
-        return on_or_decorate(lambda fn: self._conn._core.videos.on(event, fn), handler)
-
-
-class _Audio:
-    def __init__(self, conn: LiveKitConnection) -> None:
-        self._conn = conn
-
-    async def publish(
-        self,
-        source: Union[AudioFormat, Mapping[str, int], Any],
-        *,
-        quality: Optional[str] = None,
-        dtx: Optional[bool] = None,
-        echo_cancellation: Optional[bool] = None,
-        noise_suppression: Optional[bool] = None,
-        auto_gain_control: Optional[bool] = None,
-    ) -> _LocalAudio:
-        """
-        Publish this connection's sound: say its format
-        (``AudioFormat(sample_rate, channels)``), then ``await push_frame()``.
-        Needs audio.publish. Publishes the way the room's settings say; the
-        options override them. Capture processing (echo cancellation and the
-        rest) belongs to browsers: Python sends the sound it's given.
-        """
-        return await self._conn._publish_audio(
-            source,
-            quality=quality,
-            dtx=dtx,
-            echo_cancellation=echo_cancellation,
-            noise_suppression=noise_suppression,
-            auto_gain_control=auto_gain_control,
-        )
-
-    def streams(self) -> List[_RemoteAudio]:
-        """Sound received so far that's still being published. Needs audio.receive."""
-        return list(self._conn._sounds.values())
-
-    @property
-    def blocked(self) -> bool:
-        """Browsers only: always False in Python."""
+def _permits(participant: Any, capability: str) -> bool:
+    """
+    Whether the media server lets this participant use a capability: what its
+    metadata says, and its permissions once LiveKit has them. The two can
+    arrive in either order, so a capability counts once both allow it.
+    """
+    can = granted_can(getattr(participant, "metadata", None))
+    if can is not None and capability not in can:
         return False
-
-    async def unblock(self) -> None:
-        """Browsers only: nothing to do in Python."""
-
-    @overload
-    def on(self, event: str, handler: None = None) -> Callable[[_F], _F]: ...
-    @overload
-    def on(self, event: str, handler: Callable[..., Any]) -> Off: ...
-    def on(self, event: str, handler: Optional[Callable[..., Any]] = None) -> Any:
-        """``"stream"`` / ``"ended"`` with a RemoteAudio; ``"blocked"`` never fires in Python."""
-        return on_or_decorate(lambda fn: self._conn._core.audios.on(event, fn), handler)
-
-
-class _Data:
-    def __init__(self, core: ConnectionCore) -> None:
-        self._core = core
-
-    async def send(
-        self,
-        topic: str,
-        payload: Union[bytes, bytearray, memoryview, str],
-        *,
-        to: Optional[Sequence[str]] = None,
-        reliable: Optional[bool] = None,
-    ) -> None:
-        """
-        Send on a topic. Needs data.publish, and fails while the room is
-        e-stopped. Reliable messages (the default) arrive in order and are
-        retried; lossy ones (``reliable=False``) are faster and may drop, which
-        suits a stream of positions. ``to``: only these identities receive it.
-        """
-        await self._core.send(topic, payload, to=to, reliable=reliable)
-
-    @overload
-    def on(self, topic: str, handler: None = None) -> Callable[[_F], _F]: ...
-    @overload
-    def on(self, topic: str, handler: Callable[..., Any]) -> Off: ...
-    def on(self, topic: str, handler: Optional[Callable[..., Any]] = None) -> Any:
-        """Receive one topic, or every topic with "*"."""
-        return on_or_decorate(lambda fn: self._core.messages.on(topic, fn), handler)
-
-
-class _RpcApi:
-    """
-    Request and response over the room's data channel: call a method on
-    another connection and await its answer. Both sides need data.publish.
-    Payloads are JSON.
-    """
-
-    def __init__(self, core: ConnectionCore) -> None:
-        self._core = core
-
-    async def call(self, identity: str, method: str, payload: Any = None, *, timeout_ms: Optional[float] = None) -> Any:
-        """Call ``method`` on the connection named ``identity``. Raises rpc_timeout if it
-        doesn't answer within ``timeout_ms`` (default 10000)."""
-        return await self._core.rpc.call(identity, method, payload, timeout_ms)
-
-    @overload
-    def handle(self, method: str, handler: None = None) -> Callable[[_H], _H]: ...
-    @overload
-    def handle(self, method: str, handler: RpcHandler) -> Off: ...
-    def handle(self, method: str, handler: Optional[RpcHandler] = None) -> Any:
-        """Answer ``method`` for anyone who calls it. One handler per method; a new one replaces
-        the old. Returns the function that removes it; ``@conn.rpc.handle("method")`` decorates."""
-        if handler is not None:
-            return self._core.rpc.handle(method, handler)
-
-        def decorator(fn: RpcHandler) -> RpcHandler:
-            self._core.rpc.handle(method, fn)
-            return fn
-
-        return decorator
-
-
-# --------------------------------------------------------------- connection
-
-
-def _permission_of(participant: Any) -> Optional[MediaPermission]:
-    """The media server's current permission for a participant, when LiveKit has it."""
     permission = getattr(participant, "permissions", None)
-    if permission is None:
-        return None
-    try:
-        if permission.ByteSize() == 0:  # not sent yet
-            return None
-    except AttributeError:
-        pass
-    sources = [int(s) for s in getattr(permission, "can_publish_sources", [])]
-    return MediaPermission(
-        can_publish=bool(permission.can_publish),
-        can_subscribe=bool(permission.can_subscribe),
-        # TrackSource: 1 camera, 2 microphone (protocol numbering).
-        sources="all"
-        if not sources
-        else ["camera" if s == 1 else "microphone" if s == 2 else "other" for s in sources],
-    )
+    if permission is None or permission.ByteSize() == 0:  # not sent yet
+        return True
+    # TrackSource: 1 camera, 2 microphone (protocol numbering). No list: any of them.
+    sources = [int(s) for s in permission.can_publish_sources]
+    if capability == "video.publish":
+        return bool(permission.can_publish) and (not sources or 1 in sources)
+    if capability == "audio.publish":
+        return bool(permission.can_publish) and (not sources or 2 in sources)
+    return bool(permission.can_subscribe)
 
 
-class LiveKitConnection:
-    """A live connection to a room."""
+class LiveKitMedia:
+    """Video and audio in one room."""
 
-    def __init__(self, rtc: Any, room: Any, grant: ConnectionGrant) -> None:
+    def __init__(self, rtc: Any, room: Any, grant: ConnectionGrant, core: ConnectionCore) -> None:
         self._rtc = rtc
         self._room = room
         self._grant = grant
-        self._remote: Dict[str, _RemoteVideo] = {}
-        self._sounds: Dict[str, _RemoteAudio] = {}
+        self._core = core
+        self._remote: Dict[str, RemoteVideo] = {}
+        self._sounds: Dict[str, RemoteAudio] = {}
 
-        async def send_data(topic: str, data: bytes, to: Optional[List[str]], reliable: bool) -> None:
-            with self._livekit_errors("send_failed", "Couldn't send"):
-                # A list, not None: LiveKit before 1.4.0 can't take None. Empty means everyone.
-                await self._local.publish_data(data, reliable=reliable, topic=topic, destination_identities=to or [])
-
-        core = self._core = ConnectionCore(dict(grant), send_data)
-
-        def own(participant: Any) -> bool:
-            return getattr(participant, "identity", None) == core.identity
-
-        def on_metadata(participant: Any, _old: Any = None, new: Optional[str] = None) -> None:
-            metadata = new if new is not None else getattr(participant, "metadata", None)
-            if own(participant):
-                core.own_grant(metadata, _permission_of(participant))
-            else:
-                core.events.emit(
-                    "participant.updated", participant_from(participant.identity, participant.name, metadata)
-                )
-
-        def on_permissions(participant: Any, _permissions: Any = None) -> None:
-            # A new grant's metadata and permissions can arrive in either order:
-            # a capability counts once both allow it.
-            if own(participant):
-                core.own_grant(participant.metadata, _permission_of(participant))
-
-        def on_data(packet: Any) -> None:
-            # A newcomer's first messages can arrive before the room announces it
-            # (about 2 s), and LiveKit then can't say who sent them: from_ is None.
-            participant = getattr(packet, "participant", None)
-            core.receive(data_message(packet.topic or "", participant.identity if participant else None, packet.data))
+        def on_permitted(participant: Any, *_: Any) -> None:
+            if participant.identity == core.identity:
+                self._allowed(participant)
 
         def on_published(publication: Any, _participant: Any = None) -> None:
             if self._wants(publication.kind):
@@ -558,94 +351,24 @@ class LiveKitConnection:
             if sound is not None:
                 core.audios.emit("ended", sound)
 
-        room.on("participant_connected", lambda p: core.events.emit("participant.joined", self._to_participant(p)))
-        room.on("participant_disconnected", lambda p: core.events.emit("participant.left", self._to_participant(p)))
-        room.on("participant_metadata_changed", on_metadata)
-        room.on("participant_permissions_changed", on_permissions)
-        room.on("room_metadata_changed", lambda _old=None, new=None: core.room_metadata(new))
-        room.on("reconnecting", lambda *_: core.link("reconnecting"))
-        room.on("reconnected", lambda *_: core.link("connected"))
-        room.on("disconnected", lambda reason=None, *_: core.link("disconnected", self._reason(reason)))
-        room.on("data_received", on_data)
+        room.on("participant_metadata_changed", on_permitted)
+        room.on("participant_permissions_changed", on_permitted)
+        room.on("reconnecting", lambda *_: core.link_state("media", "reconnecting"))
+        room.on("reconnected", lambda *_: core.link_state("media", "connected"))
+        room.on("disconnected", lambda reason=None, *_: core.end(media_end_reason(reason)))
         room.on("track_published", on_published)
         room.on("track_subscribed", on_subscribed)
         room.on("track_unsubscribed", on_unsubscribed)
         core.events.on("capabilities", lambda _can: self._subscriptions())
 
-        self.video = _Video(self)
-        self.audio = _Audio(self)
-        self.data = _Data(core)
-        self.rpc = _RpcApi(core)
+    def videos(self) -> List[RemoteVideo]:
+        return list(self._remote.values())
 
-    def __repr__(self) -> str:
-        return f"LiveKitConnection(room_id={self.room_id!r}, identity={self.identity!r}, state={self.state!r})"
-
-    async def __aenter__(self) -> LiveKitConnection:
-        return self
-
-    async def __aexit__(self, *_: Any) -> None:
-        await self.disconnect()
-
-    @property
-    def room_id(self) -> str:
-        return self._core.room_id
-
-    @property
-    def identity(self) -> str:
-        return self._core.identity
-
-    @property
-    def can(self) -> Tuple[Capability, ...]:
-        """What this connection may do now. It follows changes your server makes with
-        ``room.participants.update()``; the "capabilities" event says when."""
-        return self._core.can  # type: ignore[return-value]
-
-    @property
-    def state(self) -> ConnectionState:
-        return self._core.state
-
-    @property
-    def estop(self) -> Optional[EstopState]:
-        """The room's e-stop while it's latched: nobody can send data until it's cleared."""
-        return self._core.estop  # type: ignore[return-value]
-
-    @property
-    def media(self) -> Optional[GrantMedia]:
-        """How the room asks connections to publish, from its settings. publish() applies it;
-        per-call options override it. None with servers that don't send it."""
-        return self._core.media  # type: ignore[return-value]
-
-    def participants(self) -> List[Participant]:
-        """Everyone else in the room right now."""
-        return [self._to_participant(p) for p in self._room.remote_participants.values()]
-
-    def failsafe(self, *, topics: Optional[Sequence[str]] = None, timeout_ms: Optional[float] = None) -> DeviceFailsafe:
-        """
-        For devices: say when to stop moving. Data on ``topics`` is input; the
-        failsafe stops after ``timeout_ms`` (default 500) without any, when its
-        sender leaves, on the e-stop and when the link drops. Messages still
-        reach your handlers: check ``state == "active"`` to ignore input while
-        stopped.
-        """
-        return self._core.failsafe(topics=topics, timeout_ms=timeout_ms)
-
-    @overload
-    def on(self, event: str, handler: None = None) -> Callable[[_F], _F]: ...
-    @overload
-    def on(self, event: str, handler: Callable[..., Any]) -> Off: ...
-    def on(self, event: str, handler: Optional[Callable[..., Any]] = None) -> Any:
-        """
-        ``participant.joined``, ``participant.left``, ``participant.updated``
-        (a Participant); ``capabilities`` (this connection's new ``can``);
-        ``estop`` (the e-stop, or None when cleared); ``reconnecting``,
-        ``reconnected``; ``disconnected`` (a reason). Returns the function that
-        unsubscribes; ``@conn.on("event")`` decorates.
-        """
-        return on_or_decorate(lambda fn: self._core.events.on(event, fn), handler)
+    def sounds(self) -> List[RemoteAudio]:
+        return list(self._sounds.values())
 
     async def disconnect(self) -> None:
         await _leave(self._room)
-        self._core.link("disconnected", "client")
 
     # ----------------------------------------------------------- internals
 
@@ -720,16 +443,9 @@ class LiveKitConnection:
             if err.code != "not_connected":
                 raise
 
-    def _reason(self, reason: Any) -> str:
-        if reason is None:
-            return ""
-        try:
-            return str(self._rtc.DisconnectReason.Name(reason))
-        except Exception:
-            return str(reason)
-
-    def _to_participant(self, p: Any) -> Participant:
-        return participant_from(p.identity, getattr(p, "name", None), getattr(p, "metadata", None))
+    def _allowed(self, local: Any) -> None:
+        """What the media server lets this connection do changed."""
+        self._core.media_allows(lambda capability: _permits(local, capability))
 
     def _wants(self, kind: Any) -> bool:
         """Whether this connection takes a track of this kind."""
@@ -748,11 +464,10 @@ class LiveKitConnection:
                     publication.set_subscribed(wanted)
 
     def _joined(self) -> None:
-        """The join finished: take in the room's state, subscribe, and pick up anything already subscribed."""
-        self._core.room_metadata(getattr(self._room, "metadata", None), True)
+        """The join finished: subscribe, and pick up anything already subscribed."""
         local = self._local_or_none()
         if local is not None:
-            self._core.own_grant(getattr(local, "metadata", None), _permission_of(local))
+            self._allowed(local)
         self._subscriptions()
         for participant in list(self._room.remote_participants.values()):
             for publication in list(participant.track_publications.values()):
@@ -766,8 +481,8 @@ class LiveKitConnection:
         key = publication.sid or participant.identity
         if key in self._remote:
             return
-        owner = self._to_participant(participant)
-        video = _RemoteVideo(self._rtc, self, track, owner.identity, owner.video or publication.name or "main")
+        name = video_name_from(getattr(participant, "metadata", None)) or publication.name or "main"
+        video = _RemoteVideo(self._rtc, self, track, participant.identity, name)
         self._remote[key] = video
         self._core.videos.emit("stream", video)
 
@@ -779,7 +494,7 @@ class LiveKitConnection:
         self._sounds[key] = sound
         self._core.audios.emit("stream", sound)
 
-    async def _publish_video(self, source: Any, **options: Any) -> _LocalVideo:
+    async def publish_video(self, source: Any, **options: Any) -> LocalVideo:
         require_capability(self._core.can, "video.publish")
         width, height = _size(source)
         plan = video_plan((self._core.media or {}).get("video"), **options)
@@ -791,7 +506,7 @@ class LiveKitConnection:
             publication = await self._answered(local.publish_track(track, video_publish_options(rtc, plan)))
         return _LocalVideo(rtc, self, name, video_source, publication)
 
-    async def _publish_audio(self, source: Any, **options: Any) -> _LocalAudio:
+    async def publish_audio(self, source: Any, **options: Any) -> LocalAudio:
         require_capability(self._core.can, "audio.publish")
         fmt = _format(source)
         plan = audio_plan((self._core.media or {}).get("audio"), **options)

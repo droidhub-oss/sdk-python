@@ -1,6 +1,7 @@
 """
-What every transport's connection keeps the same way: its capabilities, the
-room's e-stop, the link state, events, data routing and RPC.
+The state of one connection, whatever carries it: capabilities, who's in the
+room, the pause, the link, events, data routing and RPC. The data link feeds
+it, and so does the media session about video and audio.
 """
 
 from __future__ import annotations
@@ -10,12 +11,16 @@ import inspect
 import json
 import secrets
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+
+from typing_extensions import Literal, Protocol
 
 from ._connection import (
     ConnectionState,
     DataMessage,
+    DisconnectReason,
     Participant,
+    Refusal,
     RpcContext,
     RpcHandler,
 )
@@ -23,29 +28,18 @@ from ._errors import DroidHubError
 from ._failsafe import DeviceFailsafe
 from ._hub import Hub
 
+if TYPE_CHECKING:
+    from ._link import Snapshot
+    from .types import PauseState
+
 __all__ = [
     "RPC_TOPIC",
     "ConnectionCore",
-    "MediaPermission",
-    "data_message",
-    "estop_from",
     "granted_can",
-    "participant_from",
+    "media_end_reason",
     "require_capability",
-    "to_bytes",
+    "video_name_from",
 ]
-
-
-def to_bytes(payload: Union[bytes, bytearray, memoryview, str]) -> bytes:
-    if isinstance(payload, str):
-        return payload.encode("utf-8")
-    if isinstance(payload, (bytes, bytearray, memoryview)):
-        return bytes(payload)
-    raise DroidHubError("invalid_request", "Send a str or bytes.")
-
-
-def data_message(topic: str, sender: Optional[str], data: bytes) -> DataMessage:
-    return DataMessage(topic=topic, from_=sender, bytes=bytes(data))
 
 
 def _parse_json(text: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -59,49 +53,28 @@ def _parse_json(text: Optional[str]) -> Optional[Dict[str, Any]]:
 
 
 def granted_can(metadata: Optional[str]) -> Optional[List[str]]:
-    """What the platform granted a connection, from its metadata; None when it doesn't say."""
+    """The capabilities in a participant's metadata on the media server; None when it doesn't say."""
     can = (_parse_json(metadata) or {}).get("can")
     return [c for c in can if isinstance(c, str)] if isinstance(can, list) else None
 
 
-def participant_from(identity: str, name: Optional[str], metadata: Optional[str]) -> Participant:
-    """What the platform put in a participant's metadata."""
+def video_name_from(metadata: Optional[str]) -> Optional[str]:
+    """The name a participant's video goes by, from its metadata on the media server."""
     camera = (_parse_json(metadata) or {}).get("camera")
-    return Participant(
-        identity=identity,
-        name=name or None,
-        can=granted_can(metadata) or [],  # type: ignore[arg-type]
-        video=camera if isinstance(camera, str) else None,
-    )
+    return camera if isinstance(camera, str) else None
 
 
-ROOM_STATE_VERSION = 1
-"""The version of the room's state (``droidhub.v`` in its metadata) this SDK reads."""
-
-
-def estop_from(room_metadata: Optional[str]) -> Optional[Dict[str, Any]]:
-    """
-    The e-stop the platform keeps in the room's metadata. A room state whose
-    version this SDK doesn't know can't say whether the room is e-stopped, so
-    it counts as e-stopped (fail safe). No version at all (an older server)
-    reads as usual.
-    """
-    state = (_parse_json(room_metadata) or {}).get("droidhub")
-    if not isinstance(state, dict):
-        return None
-    if "v" in state:
-        v = state["v"]
-        # bool is an int in Python, and true isn't version 1.
-        if type(v) is not int or v != ROOM_STATE_VERSION:
-            return {
-                "at": "",
-                "reason": f"This SDK can't read the room's safety state (version {json.dumps(v)}): update it.",
-            }
-    estop = state.get("estop")
-    if not isinstance(estop, dict) or not isinstance(estop.get("at"), str):
-        return None
-    reason = estop.get("reason")
-    return {"at": estop["at"], "reason": reason if isinstance(reason, str) else None}
+def media_end_reason(reason: Any) -> DisconnectReason:
+    """Why the connection ended, from LiveKit's DisconnectReason."""
+    ends: Dict[int, DisconnectReason] = {
+        1: "client",
+        2: "superseded",
+        3: "server_shutdown",
+        4: "removed",
+        5: "room_closed",  # the room was deleted
+        10: "room_closed",  # or closed
+    }
+    return ends.get(reason if isinstance(reason, int) else 0, "network")
 
 
 def require_capability(can: Sequence[str], needed: str) -> None:
@@ -194,7 +167,7 @@ class Rpc:
 
         if envelope.get("kind") == "res":
             call = self._pending.get(envelope["id"])
-            # Only the connection that was called can answer, and only when the media server says it's them.
+            # Only the connection that was called can answer. The relay says who sent it.
             if call is None or message.from_ is None or message.from_ != call.to:
                 return
             del self._pending[envelope["id"]]
@@ -211,8 +184,8 @@ class Rpc:
                 )
             return
         if envelope.get("kind") == "req":
-            # The caller is who the media server says sent it, never what the request claims: a request
-            # whose sender isn't known yet (a newcomer's first moments) goes unanswered; its caller times out.
+            # The caller is who the relay says sent it, never what the request claims. A server has no
+            # connection to answer.
             if not message.from_:
                 return
             task = asyncio.ensure_future(self._answer(envelope, message.from_))
@@ -249,7 +222,7 @@ class Rpc:
                     "ok": False,
                     "error": {"code": code, "message": text},
                 }
-        # Without data.publish (or while e-stopped) there's no way to answer: the caller times out.
+        # Without data.publish (or while the room is paused) there's no way to answer: the caller times out.
         try:
             try:
                 await self._send(sender, response)
@@ -279,66 +252,66 @@ def _ms(value: float) -> str:
 # ---------------------------------------------------------------- connection
 
 
-@dataclass
-class MediaPermission:
-    """What the media server lets this connection do right now, when the transport can say."""
+# Messages and comings and goings kept for an app that is still waiting for connect() to return.
+MAX_WAITING = 1000
 
-    can_publish: bool
-    sources: Union[List[str], str]
-    """Sources it may publish ("camera", "microphone", "other"); "all" when the server doesn't narrow them."""
-    can_subscribe: bool
+Payload = Union[bytes, bytearray, memoryview, str]
 
 
-def _permits(permission: MediaPermission, capability: str) -> bool:
-    """Whether the media server already allows a capability. data.publish isn't checked: an e-stop withholds it."""
+class DataSender(Protocol):
+    """The data link, as the core sends through it."""
 
-    def source(name: str) -> bool:
-        return permission.can_publish and (permission.sources == "all" or name in permission.sources)
+    @property
+    def up(self) -> bool: ...
 
-    if capability == "video.publish":
-        return source("camera")
-    if capability == "audio.publish":
-        return source("microphone")
-    if capability in ("video.receive", "audio.receive"):
-        return permission.can_subscribe
-    return True
-
-
-SendData = Callable[[str, bytes, Optional[List[str]], bool], Awaitable[None]]
+    async def send(self, topic: str, payload: Union[bytes, str], to: Optional[List[str]], reliable: bool) -> None: ...
 
 
 class ConnectionCore:
-    """
-    The transport feeds it what its media server reports and supplies
-    ``send_data(topic, bytes, to, reliable)``.
-    """
+    link: DataSender
+    """Set before anything is sent or received."""
 
-    def __init__(self, grant: Dict[str, Any], send_data: SendData) -> None:
+    def __init__(self, grant: Dict[str, Any]) -> None:
         self.room_id: str = grant["room"]["id"]
         self.identity: str = grant["identity"]
         self.media: Optional[Dict[str, Any]] = grant.get("media") or None
         self.can: Tuple[str, ...] = tuple(grant.get("can") or ())
-        self.estop: Optional[Dict[str, Any]] = None
+        self.paused: Optional[PauseState] = None
         self.state: ConnectionState = "connected"
 
         self.events: Hub[Any] = Hub()
         self.messages: Hub[DataMessage] = Hub()
         self.videos: Hub[Any] = Hub()
         self.audios: Hub[Any] = Hub()
-        self._send_data = send_data
         self.rpc = Rpc(
             self.identity,
             lambda to, envelope: self._send_allowed(
                 RPC_TOPIC, json.dumps(envelope, separators=(",", ":")), to=[to], reliable=True
             ),
         )
+        self.on_end: Optional[Callable[[], Awaitable[None]]] = None
+        """Called once when the connection ends, to let go of what carries it."""
+        self.released: Optional[asyncio.Future[None]] = None
+        """Done when that is."""
+
         self._input_watchers: Dict[int, Callable[[DataMessage], None]] = {}
         self._next_watcher = 0
+        self._roster: Optional[Dict[str, Participant]] = None
+        """Everyone else in the room; None until it's joined."""
+        # What the platform grants, and which of it the media server already allows.
+        self._granted: Tuple[str, ...] = self.can
+        self._allowed: Callable[[str], bool] = lambda _capability: True
+        # What's down right now.
+        self._down: Set[Literal["data", "media"]] = set()
+        # What happened before connect() returned, in order; None once it has.
+        self._waiting: Optional[List[Callable[[], None]]] = []
+
+    # ---------------------------------------------------------- sending
 
     async def send(
         self,
         topic: str,
-        payload: Union[bytes, bytearray, memoryview, str],
+        payload: Payload,
         *,
         to: Optional[Sequence[str]] = None,
         reliable: Optional[bool] = None,
@@ -351,7 +324,7 @@ class ConnectionCore:
     async def _send_allowed(
         self,
         topic: str,
-        payload: Union[bytes, bytearray, memoryview, str],
+        payload: Payload,
         *,
         to: Optional[Sequence[str]] = None,
         reliable: Optional[bool] = None,
@@ -359,19 +332,29 @@ class ConnectionCore:
         """The checks every send makes, reserved topics included (RPC's own)."""
         if self.state == "disconnected":
             raise DroidHubError("not_connected", "This connection has ended.")
+        if not self.link.up:
+            raise DroidHubError("not_connected", "The link to the room is down. It's being restored.")
         require_capability(self.can, "data.publish")
-        if self.estop:
-            raise DroidHubError("estopped", "The room is e-stopped: nobody can send data until it's cleared.", 409)
+        if self.paused:
+            raise DroidHubError("room_paused", "The room is paused: nobody can send data until it's resumed.", 409)
         if not isinstance(topic, str) or not 1 <= len(topic) <= MAX_TOPIC_LENGTH:
             raise DroidHubError("invalid_request", f"A topic is 1 to {MAX_TOPIC_LENGTH} characters.")
-        data = to_bytes(payload)
-        if len(data) > MAX_PAYLOAD_BYTES:
-            raise DroidHubError(
-                "payload_too_large", f"A message is at most 15 KiB; this one is {len(data)} bytes.", 413
-            )
-        await self._send_data(topic, data, list(to) if to is not None else None, True if reliable is None else reliable)
+        if to is not None and (isinstance(to, str) or not all(isinstance(identity, str) for identity in to)):
+            raise DroidHubError("invalid_request", "to must be a list of identities.")
+        text_or_bytes, size = _checked(payload)
+        if size > MAX_PAYLOAD_BYTES:
+            raise DroidHubError("payload_too_large", f"A message is at most 15 KiB; this one is {size} bytes.", 413)
+        await self.link.send(
+            topic, text_or_bytes, list(to) if to is not None else None, True if reliable is None else reliable
+        )
+
+    # -------------------------------------------------------- receiving
 
     def receive(self, message: DataMessage) -> None:
+        if self._waiting is not None:
+            if len(self._waiting) < MAX_WAITING:
+                self._waiting.append(lambda: self.receive(message))
+            return
         if message.topic == RPC_TOPIC:
             self.rpc.receive(message)
             return
@@ -384,6 +367,12 @@ class ConnectionCore:
         self.messages.emit(message.topic, message)
         self.messages.emit("*", message)
 
+    def start(self) -> None:
+        """connect() has returned and the app had its chance to listen: hand over what came in meanwhile."""
+        waiting, self._waiting = self._waiting or [], None
+        for tell in waiting:
+            tell()
+
     def watch_input(self, handler: Callable[[DataMessage], None]) -> Callable[[], None]:
         """Sees every data message (RPC aside) before the app's handlers do."""
         token = self._next_watcher
@@ -391,45 +380,113 @@ class ConnectionCore:
         self._input_watchers[token] = handler
         return lambda: self._input_watchers.pop(token, None) and None
 
+    def refused(self, topic: str, error: DroidHubError) -> None:
+        self.events.emit("refused", Refusal(topic, error))
+
     def failsafe(self, *, topics: Optional[Sequence[str]] = None, timeout_ms: Optional[float] = None) -> DeviceFailsafe:
-        """A failsafe on this connection's link, e-stop and input."""
+        """A failsafe on this connection's link, pause and input."""
         return DeviceFailsafe(self, topics=topics, timeout_ms=timeout_ms)
 
-    def own_grant(self, metadata: Optional[str], permission: Optional[MediaPermission] = None) -> None:
-        """
-        This connection's grant (from its metadata) or its media permission
-        changed. A capability counts once the media server allows it too, so
-        "capabilities" never announces something publish() would still be
-        refused; taking one away counts at once.
-        """
-        granted = granted_can(metadata)
-        if granted is None:
+    # --------------------------------------------------------- the room
+
+    def participants(self) -> List[Participant]:
+        return list((self._roster or {}).values())
+
+    def joined(self, room: Snapshot) -> None:
+        """The room as it is on joining, or on coming back: whatever changed meanwhile is announced."""
+        now = {p.identity: p for p in room.participants}
+        had = now if self._roster is None else dict(self._roster)
+        self._roster = now
+        for identity, p in had.items():
+            if identity not in now:
+                self._tell("participant.left", p)
+        for identity, p in now.items():
+            if identity not in had:
+                self._tell("participant.joined", p)
+            elif had[identity] != p:
+                self._tell("participant.updated", p)
+        self.set_paused(room.paused)
+        self.set_granted(room.can)
+
+    def participant(self, change: Literal["joined", "left", "updated"], participant: Participant) -> None:
+        roster = self._roster = self._roster or {}
+        if change == "left":
+            roster.pop(participant.identity, None)
+        else:
+            roster[participant.identity] = participant
+        self._tell(f"participant.{change}", participant)
+
+    def _tell(self, event: str, participant: Participant) -> None:
+        """In order with the messages: a failsafe must see a command before it sees its sender leave."""
+        if self._waiting is not None:
+            self._waiting.append(lambda: self.events.emit(event, participant))
+        else:
+            self.events.emit(event, participant)
+
+    def set_paused(self, paused: Optional[PauseState]) -> None:
+        if paused == self.paused:
             return
-        can = tuple(c for c in granted if _permits(permission, c)) if permission else tuple(granted)
+        self.paused = paused
+        self.events.emit("paused", paused)
+
+    # ----------------------------------------------------- capabilities
+
+    def set_granted(self, can: Sequence[str]) -> None:
+        """What the platform lets this connection do changed."""
+        self._granted = tuple(can)
+        self._settle_can()
+
+    def media_allows(self, allowed: Callable[[str], bool]) -> None:
+        """
+        What the media server allows changed. A capability counts once both
+        agree, so "capabilities" never announces something publish() would
+        still be refused; taking one away counts at once.
+        """
+        self._allowed = allowed
+        self._settle_can()
+
+    def _settle_can(self) -> None:
+        can = tuple(c for c in self._granted if c == "data.publish" or self._allowed(c))
         if len(can) == len(self.can) and all(c in self.can for c in can):
             return
         self.can = can
         self.events.emit("capabilities", can)
 
-    def room_metadata(self, metadata: Optional[str], quiet: bool = False) -> None:
-        estop = estop_from(metadata)
-        old = self.estop
-        if (estop or {}).get("at") == (old or {}).get("at") and (estop or {}).get("reason") == (old or {}).get(
-            "reason"
-        ):
-            return
-        self.estop = estop
-        if not quiet:
-            self.events.emit("estop", estop)
+    # --------------------------------------------------------- the link
 
-    def link(self, state: ConnectionState, detail: Optional[str] = None) -> None:
-        if state == self.state:
+    def link_state(self, which: Literal["data", "media"], state: Literal["connected", "reconnecting"]) -> None:
+        """One of the two links went down or came back: the connection is up while both are."""
+        if self.state == "disconnected":
             return
-        self.state = state
-        if state == "reconnecting":
-            self.events.emit("reconnecting")
-        elif state == "connected":
-            self.events.emit("reconnected")
+        if state == "connected":
+            self._down.discard(which)
         else:
-            self.rpc.close()
-            self.events.emit("disconnected", detail or "")
+            self._down.add(which)
+        now: ConnectionState = "reconnecting" if self._down else "connected"
+        if now == self.state:
+            return
+        self.state = now
+        self.events.emit("reconnected" if now == "connected" else "reconnecting")
+
+    def end(self, reason: DisconnectReason) -> None:
+        """The connection is over, both links with it."""
+        if self.state == "disconnected":
+            return
+        self.state = "disconnected"
+        if self.on_end is not None:
+            self.released = asyncio.ensure_future(self.on_end())
+        self.rpc.close()
+        self.events.emit("disconnected", reason)
+
+
+def _checked(payload: Payload) -> Tuple[Union[bytes, str], int]:
+    """A payload as it's sent, and its size in bytes."""
+    if isinstance(payload, str):
+        try:
+            return payload, len(payload.encode("utf-8"))
+        except UnicodeEncodeError as err:
+            raise DroidHubError("invalid_request", f"This text isn't valid Unicode: {err}") from err
+    if isinstance(payload, (bytes, bytearray, memoryview)):
+        data = bytes(payload)
+        return data, len(data)
+    raise DroidHubError("invalid_request", "Send a str or bytes.")

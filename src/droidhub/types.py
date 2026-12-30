@@ -23,8 +23,8 @@ Timestamp = str
 """Timestamps are ISO 8601 strings, as the API sends them."""
 
 
-class EstopState(TypedDict):
-    """A latched e-stop."""
+class PauseState(TypedDict):
+    """Since when a room is paused, and why."""
 
     at: Timestamp
     reason: Optional[str]
@@ -52,8 +52,8 @@ class Room(TypedDict):
     hlsPlaybackUrl: Optional[str]
     """The main video stream's HLS playlist."""
     videoStreams: List[VideoStreamInfo]
-    estop: Optional[EstopState]
-    """Latched: nobody in the room can send data until it's cleared."""
+    paused: Optional[PauseState]
+    """Set while the room is paused: nobody in it can send data until it's resumed."""
     createdAt: Timestamp
     updatedAt: Timestamp
 
@@ -101,6 +101,8 @@ class RoomParticipant(TypedDict):
     """The name its video is published under, when it publishes video."""
     keyId: Optional[str]
     """The stream key it connected with; None for an API key or the dashboard."""
+    media: bool
+    """Whether it has video and audio. One that joined for data alone doesn't, and can't be given any."""
     tracks: NotRequired[List[ParticipantTrack]]
     """What it publishes now. Servers before 0.6 send none."""
     joinedAt: Timestamp
@@ -256,6 +258,8 @@ WebhookEventType = Literal[
     "stream.live",
     "stream.hls_ready",
     "stream.ended",
+    "stream.paused",
+    "stream.resumed",
     "stream.estopped",
     "stream.estop_cleared",
     "camera.connected",
@@ -274,6 +278,8 @@ PlatformEventType = Literal[
     "stream.live",
     "stream.hls_ready",
     "stream.ended",
+    "stream.paused",
+    "stream.resumed",
     "stream.estopped",
     "stream.estop_cleared",
     "camera.connected",
@@ -310,7 +316,21 @@ class StreamEndedData(TypedDict):
     hlsPlaybackUrl: Optional[str]
 
 
+class StreamPausedData(TypedDict):
+    """The room was paused: nobody in it can send data."""
+
+    streamId: str
+    reason: Optional[str]
+    by: Literal["api", "dashboard"]
+
+
+class StreamResumedData(TypedDict):
+    streamId: str
+
+
 class StreamEstoppedData(TypedDict):
+    """From API v1's e-stop."""
+
     streamId: str
     reason: Optional[str]
     by: Literal["api", "dashboard"]
@@ -406,6 +426,20 @@ class StreamEndedEvent(TypedDict):
     data: StreamEndedData
 
 
+class StreamPausedEvent(TypedDict):
+    id: str
+    type: Literal["stream.paused"]
+    createdAt: Timestamp
+    data: StreamPausedData
+
+
+class StreamResumedEvent(TypedDict):
+    id: str
+    type: Literal["stream.resumed"]
+    createdAt: Timestamp
+    data: StreamResumedData
+
+
 class StreamEstoppedEvent(TypedDict):
     id: str
     type: Literal["stream.estopped"]
@@ -494,6 +528,8 @@ DroidHubWebhookEvent = Union[
     StreamLiveEvent,
     StreamHlsReadyEvent,
     StreamEndedEvent,
+    StreamPausedEvent,
+    StreamResumedEvent,
     StreamEstoppedEvent,
     StreamEstopClearedEvent,
     CameraConnectedEvent,
@@ -566,7 +602,9 @@ class GrantMedia(TypedDict):
     audio: GrantMediaAudio
 
 
-class GrantTransport(TypedDict):
+class GrantLink(TypedDict):
+    """Where to connect, and with what."""
+
     kind: str
     url: str
     token: str
@@ -577,9 +615,13 @@ class GrantRoom(TypedDict):
 
 
 class ConnectionGrant(TypedDict):
-    """What it takes to join a room: the transport to use and its credentials."""
+    """What it takes to join a room: where to connect, and the credentials."""
 
-    transport: GrantTransport
+    data: Optional[GrantLink]
+    """The WebSocket for messages, RPC, who's there and permissions. None from a server
+    that has none: this SDK can't join it."""
+    transport: Optional[GrantLink]
+    """What carries video and audio. None when ``can`` has neither."""
     room: GrantRoom
     identity: str
     can: List[Capability]

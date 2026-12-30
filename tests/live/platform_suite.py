@@ -1,7 +1,7 @@
 """
 What a server can do to a room it doesn't sit in, and what connections hear
 about it: who's connected, changing what they may do, sending data from the
-server, the e-stop, RPC between connections, audio, sessions, and the org
+server, pausing, RPC between connections, audio, sessions, and the org
 (keys, invitations, members, webhooks), media settings, the event log and
 webhook deliveries. Needs an API key with every scope. A port of sdk-js
 test/platform.test.mjs.
@@ -159,7 +159,7 @@ async def main() -> None:
             and as_bob["keyId"] == bob_key["key"]["id"],
         )
         check("dh.keys.get", (await dh.keys.get(bob_key["key"]["id"]))["label"] == "bob")
-        check("a new room isn't e-stopped", (await handle.get())["estop"] is None)
+        check("a new room isn't paused", (await handle.get())["paused"] is None)
 
         # ----------------------------------------------- who's connected
         alice = await join(API_KEY, room["id"], identity="alice", name="Alice")
@@ -183,7 +183,6 @@ async def main() -> None:
         check("a room's stream key sees who's connected", len(via_key) == 2)
 
         # ------------------------------------- changing what a connection may do
-        # The media server announces a newcomer to the others about 3 s after it joins.
         await wait_for("alice to see bob", lambda: any(p.identity == "bob" for p in alice.participants()), 10000)
         bob_can: List[str] = []
         bob.on("capabilities", lambda can: bob_can.append(",".join(can)))
@@ -254,48 +253,39 @@ async def main() -> None:
         check("a call nobody answers times out", isinstance(silent, DroidHubError) and silent.code == "rpc_timeout")
         check('RPC traffic stays out of "*"', "dh.rpc" not in everything)
 
-        # ------------------------------------------------------ e-stop
-        bob_estop: List[Any] = []
-        bob.on("estop", bob_estop.append)
-        latched = await handle.estop("test stop")
+        # ------------------------------------------------------- pausing
+        bob_pause: List[Any] = []
+        bob.on("paused", bob_pause.append)
+        paused = await handle.pause("test pause")
         check(
-            "room.estop latches",
-            latched["reason"] == "test stop" and ((await handle.get())["estop"] or {}).get("reason") == "test stop",
+            "room.pause pauses it",
+            paused["reason"] == "test pause" and ((await handle.get())["paused"] or {}).get("reason") == "test pause",
         )
-        await wait_for("bob to hear the e-stop", lambda: len(bob_estop) == 1)
+        await wait_for("bob to hear the pause", lambda: len(bob_pause) == 1)
         check(
-            'connections hear it ("estop") and see it',
-            (bob.estop or {}).get("reason") == "test stop" and bob_estop[0]["reason"] == "test stop",
+            'connections hear it ("paused") and see it',
+            (bob.paused or {}).get("reason") == "test pause" and bob_pause[0]["reason"] == "test pause",
         )
-        stopped = await rejects(bob.data.send("chat", "during"))
-        check("nobody can send while it's latched", isinstance(stopped, DroidHubError) and stopped.code == "estopped")
-        server_stopped = await rejects(handle.data.send("cmd", "during"))
+        held = await rejects(bob.data.send("chat", "during"))
+        check("nobody can send meanwhile", isinstance(held, DroidHubError) and held.code == "room_paused")
+        server_held = await rejects(handle.data.send("cmd", "during"))
         check(
             "not even the server",
-            isinstance(server_stopped, DroidHubError)
-            and server_stopped.code == "estopped"
-            and server_stopped.status == 409,
+            isinstance(server_held, DroidHubError) and server_held.code == "room_paused" and server_held.status == 409,
         )
         rooms = await dh.room.list()
         check(
             "rooms list shows it",
-            (next(r for r in rooms if r["id"] == room["id"])["estop"] or {}).get("reason") == "test stop",
+            (next(r for r in rooms if r["id"] == room["id"])["paused"] or {}).get("reason") == "test pause",
         )
-        await handle.clear_estop()
-        await wait_for("bob to hear it cleared", lambda: len(bob_estop) == 2)
-        check("room.clear_estop clears it, and connections hear that", bob.estop is None and bob_estop[1] is None)
+        await handle.resume()
+        await wait_for("bob to hear it's over", lambda: len(bob_pause) == 2)
+        check("room.resume resumes it, and connections hear that", bob.paused is None and bob_pause[1] is None)
         after = collect(alice, "after")
 
-        async def data_back() -> bool:
-            try:
-                await bob.data.send("after", "ok")
-            except DroidHubError:
-                pass
-            await asyncio.sleep(0.2)
-            return len(after) > 0
-
-        await wait_for("bob's data permission back", data_back)
-        check("data flows again after it's cleared", after[0]["from"] == "bob")
+        await bob.data.send("after", "ok")
+        await wait_for("data after the pause", lambda: after)
+        check("data flows again at once", after[0]["from"] == "bob")
 
         # ------------------------------ video.receive granted mid-connection
         cam = await join(API_KEY, room["id"], identity="cam", can=["video.publish"])
@@ -306,7 +296,7 @@ async def main() -> None:
             stop_frames()
 
         cleanup.append(stop_frames_async)
-        carol = await join(API_KEY, room["id"], identity="carol", can=["data.publish"])
+        carol = await join(API_KEY, room["id"], identity="carol", can=["audio.receive", "data.publish"])
         await asyncio.sleep(1.5)
         check("a connection without video.receive gets no video", len(carol.video.streams()) == 0)
         carol_stream = first_event(lambda fn: carol.video.on("stream", fn))
@@ -322,6 +312,19 @@ async def main() -> None:
             first = await race(frames.__anext__(), 10000)
             await frames.aclose()
             check("frames and all", first is not None and first.width == 160)
+
+        # ------------------------------------------------------- data alone
+        dan = await join(API_KEY, room["id"], identity="dan", can=["data.publish"])
+        dan_info = await handle.participants.get("dan")
+        check("a connection for data alone has no media", dan_info is not None and dan_info["media"] is False)
+        given = await rejects(handle.participants.update("dan", can=["video.receive"]))
+        check("and can't be given any", isinstance(given, DroidHubError) and given.code == "media_fixed")
+        await handle.participants.update("dan", can=[])
+        await wait_for("dan to only listen", lambda: dan.can == ())
+        to_dan = collect(dan, "cmd")
+        await handle.data.send("cmd", "still listening?", to=["dan"])
+        await wait_for("dan's message", lambda: to_dan)
+        check("with can=[] it only listens", True)
 
         # ------------------------------------------------------------ audio
         speaker_key = await handle.keys.create(identity="speaker", can=["audio.publish"])
@@ -415,12 +418,10 @@ async def main() -> None:
         bob_gone = first_event(lambda fn: bob.on("disconnected", fn))
         await handle.participants.remove("bob")
         t_remove = time.monotonic()
-        # With others in the room, the removal reaches the removed connection about 8 s
-        # later (measured the same in sdk-js: 8.0-8.1 s), so wait longer than that.
-        reason = await race(bob_gone, 15000)
+        reason = await race(bob_gone, 5000)
         check(
             "participants.remove disconnects them",
-            bob.state == "disconnected",
+            bob.state == "disconnected" and reason == "removed",
             f"{bob.state}, {reason!r}, {time.monotonic() - t_remove:.1f} s",
         )
         check(
